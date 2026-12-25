@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +11,12 @@ import yaml
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+if getattr(sys, "frozen", False):
+    default_home = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "NatureStudio"
+    PROJECT_ROOT = Path(os.environ.get("NATURE_STUDIO_HOME", default_home)).resolve()
+else:
+    PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 class CategoryConfig(BaseModel):
@@ -223,6 +230,8 @@ def get_settings() -> Settings:
 def get_studio_config() -> StudioYamlConfig:
     settings = get_settings()
     cfg_path = settings.resolve_path(settings.studio_config_path)
+    if not cfg_path.exists() and settings.studio_config_path == "config/studio.yaml":
+        cfg_path = RESOURCE_ROOT / "config" / "studio.yaml"
     if not cfg_path.exists():
         return StudioYamlConfig()
     data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}

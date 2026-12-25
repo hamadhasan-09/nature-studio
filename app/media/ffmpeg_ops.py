@@ -2,20 +2,20 @@
 from __future__ import annotations
 
 import json
-import shutil
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 from app.config import VideoSpec
 from app.media.atomic_files import atomic_output
+from app.media.tools import find_media_tool
 from app.worker.cancellation import run_media_process
 
 
 def _require_bin(name: str) -> str:
-    path = shutil.which(name)
+    path = find_media_tool(name)
     if not path:
-        raise RuntimeError(f"Required binary '{name}' was not found on PATH.")
+        raise RuntimeError(f"Required tool '{name}' was not found. Install FFmpeg or place both tools in the data home's tools folder.")
     return path
 
 

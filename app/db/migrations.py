@@ -8,7 +8,7 @@ from alembic.config import Config
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import Connection, Engine
 
-from app.config import PROJECT_ROOT
+from app.config import RESOURCE_ROOT
 
 _migration_lock = RLock()
 _INITIAL = "0001_initial_schema"
@@ -20,7 +20,7 @@ class MigrationError(RuntimeError):
 
 def migration_config(connection: Connection) -> Config:
     config = Config()
-    config.set_main_option("script_location", str(PROJECT_ROOT / "alembic"))
+    config.set_main_option("script_location", str(RESOURCE_ROOT / "alembic").replace("%", "%%"))
     config.attributes["connection"] = connection
     config.attributes["database_url"] = connection.engine.url.render_as_string(hide_password=False)
     return config

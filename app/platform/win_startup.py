@@ -14,6 +14,9 @@ LEGACY_VALUE_PREFIXES = ("NatureStudio", "Nature Social Studio")
 def build_startup_command(minimized: bool = True, project_root: Path | None = None) -> str:
     """Build the exact quoted launch command using pythonw.exe when available."""
     root = (project_root or PROJECT_ROOT).resolve()
+    if getattr(sys, "frozen", False):
+        flag = " --minimized" if minimized else ""
+        return f'"{Path(sys.executable).resolve()}" --home "{root}"{flag}'
     venv_pythonw = root / ".venv" / "Scripts" / "pythonw.exe"
     venv_python = root / ".venv" / "Scripts" / "python.exe"
     launcher = venv_pythonw if venv_pythonw.exists() else (venv_python if venv_python.exists() else Path(sys.executable))
@@ -32,6 +35,8 @@ def _belongs_to_studio(name: str, value: str) -> bool:
 
 
 def startup_command_valid(command: str) -> bool:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).is_file() and command == build_startup_command(True)
     launcher = PROJECT_ROOT / '.venv' / 'Scripts' / 'pythonw.exe'
     return launcher.is_file() and (PROJECT_ROOT / 'desktop_app.py').is_file() and command == build_startup_command(True)
 

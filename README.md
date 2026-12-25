@@ -1,5 +1,7 @@
 # AI Nature Content Production Studio (Windows Desktop App)
 
+For the portable Windows build, see [Installation](INSTALLATION.md), [Windows startup](WINDOWS_STARTUP.md), [Google Flow](GOOGLE_FLOW_GUIDE.md), [Troubleshooting](TROUBLESHOOTING.md) and [Backup and recovery](BACKUP_AND_RECOVERY.md).
+
 A modular native **PySide6 Windows desktop application** for turning real nature photographs into minimalist, stationary-camera **9:16 vertical (`1080×1920`, `30 FPS`, `10–15s`, MP4)** reels for Instagram Reels, YouTube Shorts, and TikTok.
 
 > **MVP Guardrails:**

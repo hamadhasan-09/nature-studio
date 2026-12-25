@@ -27,15 +27,19 @@ class DesktopInstance(QObject):
 
     def acquire(self) -> bool:
         if not self.lock.tryLock(0):
-            # The first process may still be starting its local server.
-            for _ in range(20):
+            # Wait for the first instance to acknowledge the request. A successful
+            # connection alone can precede its event loop, especially at startup.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
                 socket = QLocalSocket()
                 socket.connectToServer(self.name)
-                if socket.waitForConnected(100):
+                if socket.waitForConnected(200):
                     socket.write(b'SHOW\n')
-                    socket.waitForBytesWritten(200)
+                    socket.waitForBytesWritten(500)
+                    if socket.waitForReadyRead(2000) and b'OK' in bytes(socket.readAll()):
+                        socket.disconnectFromServer()
+                        return False
                     socket.disconnectFromServer()
-                    return False
                 time.sleep(0.05)
             raise RuntimeError('Another Studio instance owns the desktop lock but is not responding.')
         self.owned = True
@@ -64,6 +68,8 @@ class DesktopInstance(QObject):
     def _read_socket(self, socket: QLocalSocket) -> None:
         if b'SHOW' in bytes(socket.readAll()):
             self.show_requested.emit()
+            socket.write(b'OK\n')
+            socket.flush()
         socket.disconnectFromServer()
 
     def _socket_disconnected(self) -> None:

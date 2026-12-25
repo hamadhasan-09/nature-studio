@@ -1,10 +1,7 @@
 """Alembic migration environment targeting Neon PostgreSQL (or local SQLite fallback)."""
 from __future__ import annotations
 
-from logging.config import fileConfig
-
 from alembic import context
-from sqlalchemy import pool
 
 from app.config import get_settings
 from app.db.base import Base
@@ -13,6 +10,7 @@ from app.db.session import build_engine
 
 config = context.config
 if config.config_file_name is not None:
+    from logging.config import fileConfig
     fileConfig(config.config_file_name)
 
 connection_override = config.attributes.get("connection")

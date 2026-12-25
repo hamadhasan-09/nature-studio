@@ -16,6 +16,7 @@ from app.config import Settings
 from app.db.models import AuditEvent, MotionPlanRecord, ProductionJob, SourceAsset, VideoGeneration
 from app.media.atomic_files import atomic_output
 from app.media.ffmpeg_ops import probe_video
+from app.media.tools import find_media_tool
 from app.media.image_ops import prepare_vertical_source_image
 from app.schemas.agents import MotionPlan
 from app.schemas.domain import JobStatus, WorkflowStage
@@ -251,7 +252,7 @@ def validate_flow_video(path: Path) -> dict[str, Any]:
         raise ValueError('Flow clip must be vertical 9:16 at 720×1280 or higher.')
     if not 20 <= info['fps'] <= 60:
         raise ValueError('Flow clip frame rate must be between 20 and 60 fps.')
-    ffmpeg = shutil.which('ffmpeg')
+    ffmpeg = find_media_tool('ffmpeg')
     if not ffmpeg:
         raise RuntimeError('FFmpeg was not found on PATH.')
     result = run_media_process([ffmpeg, '-v', 'error', '-xerror', '-i', str(path),
