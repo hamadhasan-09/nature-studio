@@ -1,0 +1,138 @@
+brand:
+  name: "Nature Studio"
+  identity: "Photorealistic minimalist atmospheric nature footage"
+  creative_rules:
+    - "Preserve the original real photograph appearance and composition."
+    - "Animate only naturally moving environmental elements."
+    - "Keep the camera completely stationary."
+    - "No zooming, panning, transitions, filters, captions, subtitles, or text."
+    - "No fantasy-style or exaggerated AI motion."
+
+categories:
+  - id: "dark_forest"
+    label: "Dark and peaceful forests"
+    search_queries:
+      - "dark misty pine forest vertical"
+      - "deep moody evergreen forest"
+    movable_elements: ["leaves", "pine_needles", "light_mist", "shadows"]
+    static_elements: ["tree_trunks", "forest_floor", "rocks", "horizon"]
+    ambient_tags: ["forest", "wind", "birds", "woodland"]
+
+  - id: "wind_trees"
+    label: "Trees moving gently in the wind"
+    search_queries:
+      - "tall trees forest canopy vertical"
+      - "solitary tree meadow vertical"
+    movable_elements: ["branches", "leaves", "tall_grass"]
+    static_elements: ["trunk", "ground", "distant_hills", "stones"]
+    ambient_tags: ["wind", "leaves", "trees", "meadow"]
+
+  - id: "rainy_landscapes"
+    label: "Rainy landscapes"
+    search_queries:
+      - "rainy forest landscape vertical"
+      - "rain drops moody nature vertical"
+    movable_elements: ["rain", "ripples", "wet_leaves", "grass"]
+    static_elements: ["rocks", "tree_trunks", "path", "horizon"]
+    ambient_tags: ["rain", "drizzle", "storm", "forest_rain"]
+
+  - id: "quiet_lakes_rivers"
+    label: "Quiet lakes and rivers"
+    search_queries:
+      - "calm mountain lake reflection vertical"
+      - "quiet forest river vertical"
+    movable_elements: ["water_surface", "ripples", "reeds", "clouds"]
+    static_elements: ["shoreline", "rocks", "mountains", "trees"]
+    ambient_tags: ["water", "lake", "river", "stream"]
+
+  - id: "cloudy_mountains"
+    label: "Mountains under cloudy skies"
+    search_queries:
+      - "moody mountains clouds vertical"
+      - "alpine peaks overcast sky vertical"
+    movable_elements: ["clouds", "drifting_fog", "grass"]
+    static_elements: ["mountain_peaks", "ridges", "rocks", "horizon"]
+    ambient_tags: ["mountain", "wind", "highland", "ambient"]
+
+  - id: "night_nature"
+    label: "Night-time nature scenery"
+    search_queries:
+      - "quiet night forest moonlight vertical"
+      - "starry night mountains lake vertical"
+    movable_elements: ["clouds", "water_ripples", "leaves", "grass"]
+    static_elements: ["stars", "silhouettes", "mountain_peaks", "rocks"]
+    ambient_tags: ["night", "crickets", "wind", "owl"]
+
+  - id: "ocean_coastlines"
+    label: "Ocean waves and peaceful coastlines"
+    search_queries:
+      - "calm ocean waves misty coastline vertical"
+      - "minimalist sea shore overcast vertical"
+    movable_elements: ["waves", "sea_foam", "clouds", "coastal_grass"]
+    static_elements: ["cliffs", "rocks", "sand", "horizon"]
+    ambient_tags: ["ocean", "waves", "sea", "coast"]
+
+  - id: "foggy_roads"
+    label: "Foggy roads and natural landscapes"
+    search_queries:
+      - "foggy forest road vertical"
+      - "misty country road nature vertical"
+    movable_elements: ["drifting_fog", "leaves", "grass", "clouds"]
+    static_elements: ["road", "tree_trunks", "guardrail", "horizon"]
+    ambient_tags: ["fog", "wind", "quiet", "forest"]
+
+video_spec:
+  width: 1080
+  height: 1920
+  aspect_ratio: "9:16"
+  fps: 30
+  min_duration_sec: 10.0
+  max_duration_sec: 15.0
+  default_duration_sec: 12.0
+  container: "mp4"
+  video_codec: "libx264"
+  audio_codec: "aac"
+  pixel_format: "yuv420p"
+  audio_target_lufs: -20.0
+  crf: 18
+
+source_spec:
+  min_width: 720
+  min_height: 1080
+  min_crop_retention: 0.35
+  allowed_extensions: [".jpg", ".jpeg", ".png", ".webp"]
+
+qa_thresholds:
+  # Hard camera-lock thresholds (pixels / ratios across normalized 360x640 analysis frames)
+  max_camera_pan_px: 2.5
+  max_zoom_scale_drift: 0.015
+  max_rotation_deg: 0.6
+  # Composition & color preservation relative to original photo crop
+  min_composition_similarity: 0.78
+  max_color_drift_delta: 16.0
+  max_exposure_drift: 18.0
+  # Artificial motion / flicker checks
+  max_flicker_score: 6.5
+  max_motion_spike_ratio: 4.5
+  # Minimum subtle motion (only warned on real generated clips; static dry_run fixtures are explicitly flagged)
+  min_mean_motion_score: 0.08
+  max_mean_motion_score: 8.5
+  # Pass score threshold (0-100)
+  min_pass_score: 75.0
+
+orchestrator:
+  max_retries_per_stage: 2
+  retry_backoff_seconds: 3
+  require_source_approval: true
+  require_human_approval: true
+  auto_publish_enabled: false
+
+schedule:
+  timezone: "Asia/Karachi"
+  daily_post_time: "22:00"
+  approval_lead_minutes_min: 30
+  approval_lead_minutes_max: 60
+  target_platforms:
+    - "instagram_reels"
+    - "youtube_shorts"
+    - "tiktok"

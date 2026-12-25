@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nature Studio — Content Production Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark"></div>
+        <div>
+          <div class="brand-title">Nature Studio</div>
+          <div class="brand-sub">Production Pipeline · MVP</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="overview">Overview</button>
+        <button class="nav-btn" data-tab="sources">Sources &amp; Research</button>
+        <button class="nav-btn" data-tab="jobs">Production Jobs</button>
+        <button class="nav-btn" data-tab="exports">Exports</button>
+        <button class="nav-btn" data-tab="audio">Ambient Audio</button>
+        <button class="nav-btn" data-tab="history">Audit &amp; Settings</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="pill pill-safe">Export-Only · No Auto-Post</div>
+        <div class="sidebar-meta" id="dbBadge">Checking database…</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="pageTitle">Overview</h1>
+          <p class="subtitle" id="scheduleBanner">Loading Asia/Karachi schedule…</p>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn btn-secondary" id="refreshBtn">Refresh</button>
+          <button class="btn btn-primary" id="newJobModalBtn">+ New Job</button>
+        </div>
+      </header>
+
+      <div id="toast" class="toast hidden"></div>
+
+      <!-- TAB: OVERVIEW -->
+      <section class="tab-panel active" id="tab-overview">
+        <div class="stats-grid" id="statsGrid"></div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Workflow Architecture</h2>
+            <span class="muted">Deterministic Orchestrator · Human Gates Enforced</span>
+          </div>
+          <div class="pipeline-strip">
+            <div class="stage-chip">1. Research</div>
+            <span class="arrow">→</span>
+            <div class="stage-chip gate">2. Source Approval</div>
+            <span class="arrow">→</span>
+            <div class="stage-chip">3. Motion Planning</div>
+            <span class="arrow">→</span>
+            <div class="stage-chip">4. Video Generation</div>
+            <span class="arrow">→</span>
+            <div class="stage-chip">5. Quality Inspection</div>
+            <span class="arrow">→</span>
+            <div class="stage-chip gate">6. Human Approval</div>
+            <span class="arrow">→</span>
+            <div class="stage-chip">7. Export</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Action Queue (Approvals &amp; Drop-Ins)</h2>
+          </div>
+          <div id="actionQueue"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Recent Production Jobs</h2>
+          </div>
+          <div id="recentJobsTable"></div>
+        </div>
+      </section>
+
+      <!-- TAB: SOURCES -->
+      <section class="tab-panel" id="tab-sources">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header"><h2>Run Research Agent</h2></div>
+            <form id="researchForm" class="form-stack">
+              <label>Category
+                <select name="category" id="researchCategory"></select>
+              </label>
+              <div class="check-row">
+                <label><input type="checkbox" name="include_local" checked /> Local Inbox</label>
+                <label><input type="checkbox" name="include_pexels" checked /> Pexels API</label>
+                <label><input type="checkbox" name="include_unsplash" checked /> Unsplash API</label>
+              </div>
+              <label><input type="checkbox" name="user_attested_real" checked /> Attest local folder contains real photographs</label>
+              <button type="submit" class="btn btn-primary">Scan &amp; Ingest Photos</button>
+            </form>
+            <div id="researchResult" class="code-box hidden"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h2>Upload Real Photograph</h2></div>
+            <form id="uploadSourceForm" class="form-stack">
+              <label>Title <input type="text" name="title" placeholder="Misty Pine Valley" required /></label>
+              <label>Category <select name="category" id="uploadCategory"></select></label>
+              <label>Photographer / Source <input type="text" name="photographer" value="User Library" /></label>
+              <label>License <input type="text" name="license_name" value="user_owned_or_licensed" /></label>
+              <label>Image File <input type="file" name="file" accept=".jpg,.jpeg,.png,.webp" required /></label>
+              <label><input type="checkbox" name="attest_real_photograph" checked /> Confirm this is a genuine photograph (not AI-generated)</label>
+              <button type="submit" class="btn btn-secondary">Upload &amp; Crop 9:16</button>
+            </form>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Source Photo Library</h2>
+            <select id="sourceStatusFilter">
+              <option value="">All statuses</option>
+              <option value="pending">Pending approval</option>
+              <option value="approved">Approved</option>
+              <option value="rejected">Rejected</option>
+            </select>
+          </div>
+          <div id="sourcesGrid" class="sources-grid"></div>
+        </div>
+      </section>
+
+      <!-- TAB: JOBS -->
+      <section class="tab-panel" id="tab-jobs">
+        <div class="card">
+          <div class="card-header">
+            <h2>All Production Jobs</h2>
+            <select id="jobStatusFilter">
+              <option value="">All statuses</option>
+              <option value="awaiting_approval">Awaiting Approval</option>
+              <option value="awaiting_dropin">Awaiting Drop-in</option>
+              <option value="completed">Completed</option>
+              <option value="failed">Failed</option>
+              <option value="cancelled">Cancelled</option>
+            </select>
+          </div>
+          <div id="allJobsTable"></div>
+        </div>
+
+        <div class="card hidden" id="jobDetailCard">
+          <div class="card-header">
+            <div>
+              <h2 id="detailTitle">Job Detail</h2>
+              <p class="muted" id="detailMeta"></p>
+            </div>
+            <button class="btn btn-secondary" id="closeDetailBtn">Close</button>
+          </div>
+          <div id="detailBody"></div>
+        </div>
+      </section>
+
+      <!-- TAB: EXPORTS -->
+      <section class="tab-panel" id="tab-exports">
+        <div class="card">
+          <div class="card-header">
+            <h2>Exported Bundles (Manual Publishing Only)</h2>
+            <span class="muted">Instagram Reels · YouTube Shorts · TikTok</span>
+          </div>
+          <div id="exportsList"></div>
+        </div>
+      </section>
+
+      <!-- TAB: AUDIO -->
+      <section class="tab-panel" id="tab-audio">
+        <div class="card">
+          <div class="card-header">
+            <h2>Ambient Field Recordings</h2>
+            <button class="btn btn-secondary" id="scanAudioBtn">Scan Audio Folder</button>
+          </div>
+          <p class="muted" id="audioFolderHint"></p>
+          <div id="audioList"></div>
+        </div>
+      </section>
+
+      <!-- TAB: HISTORY & SETTINGS -->
+      <section class="tab-panel" id="tab-history">
+        <div class="card">
+          <div class="card-header"><h2>Providers &amp; Storage Status</h2></div>
+          <div id="providerStatusGrid" class="provider-grid"></div>
+        </div>
+        <div class="card">
+          <div class="card-header"><h2>Audit Trail</h2></div>
+          <div id="auditTable"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL: CREATE JOB -->
+  <div class="modal-backdrop hidden" id="newJobModal">
+    <div class="modal">
+      <div class="card-header">
+        <h2>Create Production Job</h2>
+        <button class="btn btn-secondary" id="closeModalBtn">×</button>
+      </div>
+      <form id="createJobForm" class="form-stack">
+        <label>Title <input type="text" name="title" placeholder="Quiet Rain Over Pine Forest" required /></label>
+        <label>Category <select name="category" id="jobCategory"></select></label>
+        <label>Source Photo (optional — leave blank to run Research Agent)
+          <select name="source_asset_id" id="jobSourceSelect"><option value="">Auto-research from category</option></select>
+        </label>
+        <div class="grid-2">
+          <label>Video Provider
+            <select name="video_provider">
+              <option value="manual">Manual drop-in / dry-run</option>
+              <option value="kling">Kling AI</option>
+              <option value="veo">Google Veo (Gemini API)</option>
+            </select>
+          </label>
+          <label>Duration (10–15s)
+            <input type="number" name="target_duration_sec" min="10" max="15" step="0.5" value="12" />
+          </label>
+        </div>
+        <label><input type="checkbox" name="dry_run" /> Dry-run mode (generates labeled static test fixture MP4 — NOT real footage)</label>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" id="cancelModalBtn">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create &amp; Start Orchestrator</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
