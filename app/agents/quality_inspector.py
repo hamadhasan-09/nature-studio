@@ -50,6 +50,7 @@ Return ONLY JSON with keys:
         self,
         vg: VideoGeneration,
         cropped_source_key: str,
+        use_vision: bool = True,
     ) -> QualityReport:
         if not vg.normalized_storage_key:
             raise ValueError(f"VideoGeneration {vg.id} has no normalized video to inspect.")
@@ -67,7 +68,7 @@ Return ONLY JSON with keys:
             info = probe_video(video_path)
             metrics = analyze_video_metrics(video_path, src_img)
             sample_frames = extract_sample_frames(video_path, tmp_dir / "frames", count=5)
-            vlm_review = self._optional_vlm_review(src_img, sample_frames)
+            vlm_review = self._optional_vlm_review(src_img, sample_frames) if use_vision else None
 
         # 1. Hard technical specification checks
         res_ok = info["width"] == spec.width and info["height"] == spec.height

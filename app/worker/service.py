@@ -21,9 +21,11 @@ from app.db.models import ProductionJob, SourceAsset
 from app.db.session import get_session_factory, init_db
 from app.orchestrator.engine import MasterOrchestrator
 from app.schemas.domain import JobStatus, WorkflowStage
+from app.services.flow_handoff import FlowDropInMonitor
 from app.services.schedule_service import compute_schedule_status
 from app.storage import get_storage
 from app.worker.ownership import FileLease, lock_directory
+from app.worker.cancellation import WorkInterrupted, cancellation_scope
 
 
 @dataclass
@@ -194,6 +196,7 @@ class BackgroundWorkerService:
         storage = get_storage()
         orch = MasterOrchestrator(settings, studio_cfg, storage)
         session_factory = get_session_factory()
+        flow_monitor = FlowDropInMonitor(settings)
 
         # Startup restart recovery: any job left in 'running' after crash/reboot returns to 'pending'
         try:
@@ -221,6 +224,9 @@ class BackgroundWorkerService:
 
             try:
                 with session_factory() as db:
+                    with cancellation_scope(lambda: 'worker_stop' if self._stop_event.is_set() else
+                                            ('worker_pause' if not self._run_event.is_set() else None)):
+                        flow_monitor.scan(db)
                     pending_count = db.query(ProductionJob).filter_by(status=JobStatus.PENDING.value).count()
                     awaiting_approval = db.query(ProductionJob).filter_by(status=JobStatus.AWAITING_APPROVAL.value).count()
                     awaiting_dropin = db.query(ProductionJob).filter_by(status=JobStatus.AWAITING_DROPIN.value).count()
@@ -283,6 +289,8 @@ class BackgroundWorkerService:
                                 f"'{job_title}' is ready for manual Google Flow clip import.",
                             )
                         continue
+            except WorkInterrupted:
+                continue
             except Exception as exc:
                 self._emit_snapshot(active_job_id=None, active_job_title=None, last_error=str(exc))
 

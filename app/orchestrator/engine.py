@@ -478,7 +478,10 @@ class MasterOrchestrator:
             cropped_key = asset.cropped_storage_key or asset.storage_key
             with tempfile.TemporaryDirectory() as tmp:
                 local_img = self.storage.get_to_path(cropped_key, Path(tmp) / "source_9x16.jpg")
-                plan = self.motion_director.run(asset, local_img, duration_sec=job.target_duration_sec)
+                plan = self.motion_director.run(
+                    asset, local_img, duration_sec=job.target_duration_sec,
+                    use_vision=job.video_provider != 'google_flow',
+                )
 
             version = db.query(MotionPlanRecord).filter_by(job_id=job.id).count() + 1
             rec = MotionPlanRecord(
@@ -598,7 +601,10 @@ class MasterOrchestrator:
         try:
             job.status = JobStatus.RUNNING.value
             db.commit()
-            report = self.quality_inspector.run(vg, asset.cropped_storage_key or asset.storage_key)
+            report = self.quality_inspector.run(
+                vg, asset.cropped_storage_key or asset.storage_key,
+                use_vision=job.video_provider != 'google_flow',
+            )
 
             qi = QualityInspection(
                 job_id=job.id,
@@ -664,6 +670,13 @@ class MasterOrchestrator:
         if job.current_stage != WorkflowStage.HUMAN_APPROVAL.value or job.status != JobStatus.AWAITING_APPROVAL.value:
             raise ValueError(f"Job is at stage '{job.current_stage}', not '{WorkflowStage.HUMAN_APPROVAL.value}'.")
 
+        review = {}
+        if job.video_provider == 'google_flow' and decision == ApprovalDecisionType.APPROVED:
+            vg, qa = self._current_flow_review(db, job.id)
+            if not vg or not qa or not qa.passed:
+                raise ValueError('Google Flow video must pass quality inspection before approval. Request a new clip.')
+            review = {'video_generation_id': vg.id, 'quality_inspection_id': qa.id}
+
         db.add(ApprovalDecision(
             job_id=job.id,
             gate=WorkflowStage.HUMAN_APPROVAL.value,
@@ -674,7 +687,7 @@ class MasterOrchestrator:
         self._audit(
             db, "human_approval_decision",
             f"Final human approval '{decision.value}' by {reviewer}.",
-            job_id=job.id, actor=reviewer, payload={"notes": notes},
+            job_id=job.id, actor=reviewer, payload={'notes': notes, 'decision': decision.value, **review},
         )
 
         if decision == ApprovalDecisionType.APPROVED:
@@ -695,6 +708,15 @@ class MasterOrchestrator:
         db.commit()
         return job
 
+    def _current_flow_review(self, db: Session, job_id: str):
+        vg = db.query(VideoGeneration).filter_by(job_id=job_id).order_by(
+            VideoGeneration.created_at.desc(), VideoGeneration.id.desc()).first()
+        if not vg or vg.status != 'completed':
+            return None, None
+        qa = db.query(QualityInspection).filter_by(job_id=job_id, video_generation_id=vg.id).order_by(
+            QualityInspection.created_at.desc()).first()
+        return vg, qa
+
     def _run_export_stage(self, db: Session, job: ProductionJob) -> None:
         # Double-check explicit human approval record exists before exporting
         approved = (
@@ -707,6 +729,20 @@ class MasterOrchestrator:
             job.status = JobStatus.AWAITING_APPROVAL.value
             db.commit()
             return
+
+        if job.video_provider == 'google_flow':
+            current, inspection = self._current_flow_review(db, job.id)
+            decision = db.query(AuditEvent).filter_by(job_id=job.id, event_type='human_approval_decision').order_by(
+                AuditEvent.created_at.desc(), AuditEvent.id.desc()).first()
+            payload = (decision.payload_json or {}) if decision else {}
+            if (not current or not inspection or not inspection.passed or payload.get('decision') != 'approved'
+                    or payload.get('video_generation_id') != current.id
+                    or payload.get('quality_inspection_id') != inspection.id):
+                job.current_stage = WorkflowStage.HUMAN_APPROVAL.value
+                job.status = JobStatus.AWAITING_APPROVAL.value
+                job.last_error = 'The current Flow video requires passing QA and a new human approval.'
+                db.commit()
+                return
 
         asset = db.get(SourceAsset, job.source_asset_id) if job.source_asset_id else None
         vg = (

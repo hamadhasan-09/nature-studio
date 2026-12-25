@@ -201,9 +201,9 @@ class Settings(BaseSettings):
                 "active_provider": self.video_provider,
                 "google_flow": True,
                 "manual": True,
-                "paid_video_apis_enabled": self.allow_paid_video_apis,
-                "kling": bool(self.allow_paid_video_apis and self.kling_access_key and self.kling_secret_key),
-                "veo": bool(self.allow_paid_video_apis and self.gemini_api_key),
+                "paid_video_apis_enabled": False,
+                "kling": False,
+                "veo": False,
             },
             "publishing": {
                 "auto_publish_enabled": False,

@@ -49,9 +49,14 @@ def probe_video(path: Path) -> dict[str, Any]:
     a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
 
     duration = float(fmt.get("duration") or (v_stream or {}).get("duration") or 0.0)
+    try:
+        video_duration = float((v_stream or {}).get("duration") or duration)
+    except (TypeError, ValueError):
+        video_duration = duration
     fps = _parse_fps((v_stream or {}).get("avg_frame_rate") or (v_stream or {}).get("r_frame_rate"))
     return {
         "duration_sec": round(duration, 3),
+        "video_duration_sec": round(video_duration, 3),
         "format_name": fmt.get("format_name", ""),
         "size_bytes": int(fmt.get("size") or path.stat().st_size),
         "has_video": v_stream is not None,

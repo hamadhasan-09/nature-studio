@@ -67,11 +67,13 @@ class MotionDirectorAgent:
         static_phrase = ", ".join(s.replace("_", " ") for s in static_names)
 
         prompt = (
-            f"Locked-off tripod real camera footage preserving this exact nature photograph ({asset.title}) "
-            f"with identical composition, lighting, colors, and exposure. "
-            f"Only animate natural subtle movement in: {movable_phrase}. "
+            f"Locked-off tripod footage of this exact photograph: {asset.title}. "
+            f"Scene: {asset.description or (cat.label if cat else asset.category)}. "
+            f"Preserve the photograph's original composition, lighting, colors, and exposure. "
+            f"Only where already visible, animate subtle natural movement in: {movable_phrase}. "
             f"Keep completely stationary and unaltered: {static_phrase}. "
-            f"Static fixed camera, zero zoom, zero pan, zero tilt, authentic peaceful real-world nature documentary look."
+            f"Stationary camera, zero zoom, pan, tilt or shake. No transitions, artificial effects, "
+            f"filters, text, captions or added objects."
         )
         return MotionPlan(
             planner_backend="deterministic_rules",
@@ -142,8 +144,9 @@ STRICT RULES:
         asset: SourceAsset,
         cropped_image_path: Path | None,
         duration_sec: float = 12.0,
+        use_vision: bool = True,
     ) -> MotionPlan:
-        if self.settings.gemini_api_key and cropped_image_path and cropped_image_path.exists():
+        if use_vision and self.settings.gemini_api_key and cropped_image_path and cropped_image_path.exists():
             try:
                 return self._vision_plan(asset, cropped_image_path, duration_sec)
             except Exception:

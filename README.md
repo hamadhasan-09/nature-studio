@@ -39,7 +39,7 @@ Start minimized directly to the system tray (also used by Windows startup):
 - **Defaults:** Local **SQLite** (`data/nature_studio.db`) and local filesystem storage (`data/object_storage`). **Neon PostgreSQL** (`DATABASE_URL`) and **S3/R2** (`STORAGE_BACKEND=s3`) remain strictly optional.
 - **Agents:** `ResearchAgent`, `MotionDirectorAgent`, `VideoProductionAgent`, `QualityInspectorAgent` + deterministic `MasterOrchestrator`.
 - **Media & QA:** FFmpeg/FFprobe (`1080×1920`, `30 FPS`, `10–15s`, `-20 LUFS` ambient audio) + OpenCV optical-flow/RANSAC camera-lock checks (rejects panning, zooming, rotation, composition drift, filters, flicker, overlays).
-- **Google Flow Workflow:** Creates a `MotionPlan` prompt (one-click **Copy Flow Prompt** in the GUI), shows the 9:16 source photo preview, and accepts your downloaded Google Flow clip via **Import Google Flow Clip…** (or dropping `<job_id>.mp4` into `data\manual_clips\`). Paid video APIs (`kling`, `veo`) are blocked unless `ALLOW_PAID_VIDEO_APIS=true`.
+- **Google Flow Workflow:** Manual-assisted handoff with persistent source images, prompt copying, local clip validation and OpenCV QA. Paid video providers are disabled.
 - **Archived Web Dashboard:** The previous HTML/CSS/JS dashboard is archived intact under `archive/web_dashboard/`.
 
 ---
@@ -72,3 +72,12 @@ are interrupted and reaped when cancellation is requested. Resuming restarts the
 interrupted stage. Completed local video files are published by atomic rename.
 The locks coordinate processes on the same machine that share the same local
 database directory. They do not provide distributed locking for remote databases.
+
+### Manual Google Flow workflow
+
+1. Create a Google Flow job and approve its real, permitted source photograph.
+2. Select the job and use **Open Source Image**, **Copy Flow Prompt** and **Open Google Flow**. Upload the image and paste the prompt in Flow. Use **Copy Negative Prompt** if the interface offers a negative prompt field.
+3. Download a 10–15 second, stationary-camera, 9:16 clip. Use **Import Google Flow Clip…** to select it explicitly, or save it as `<job_id>.mp4` in the configured manual clips folder. Automatic matching requires the exact job ID and a stable file for at least three seconds. Ambiguous names require manual selection.
+4. The background worker checks the clip, normalizes it with FFmpeg and runs OpenCV QA. Review the result and approve export after QA passes. Publishing remains manual.
+
+Handoffs and checksums are saved beside the configured manual clips directory in a `flow/<job_id>/` folder. Originals remain in local object storage. Imports must be newer than their handoff and cannot reuse the same clip content. Google Flow is opened through its public website and requires the user's own access. The studio does not automate sign-in or call a Flow API.

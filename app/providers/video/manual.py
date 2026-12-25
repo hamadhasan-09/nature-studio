@@ -7,6 +7,7 @@ from pathlib import Path
 from app.media.ffmpeg_ops import build_static_test_fixture_video
 from app.providers.video.base import ProviderGenerationResult, VideoProvider
 from app.schemas.agents import MotionPlan
+from app.services.flow_handoff import FLOW_URL
 
 
 class ManualDropInProvider(VideoProvider):
@@ -101,32 +102,38 @@ class GoogleFlowManualProvider(ManualDropInProvider):
         motion_plan: MotionPlan,
         output_dir: Path,
         dry_run: bool = False,
+        *,
+        handoff: dict | None = None,
+        clip_path: Path | None = None,
     ) -> ProviderGenerationResult:
-        result = super().generate(
-            job_id=job_id,
-            source_image_path=source_image_path,
-            motion_plan=motion_plan,
-            output_dir=output_dir,
-            dry_run=dry_run,
-        )
-        if result.status == "awaiting_dropin":
-            expected = self.dropin_dir / f"{job_id}.mp4"
-            result.response_metadata = {
+        output_dir.mkdir(parents=True, exist_ok=True)
+        expected = self.dropin_dir / f'{job_id}.mp4'
+        metadata = {
                 "provider_mode": "manual_assisted_google_flow",
                 "uses_unofficial_api": False,
                 "paid_api_called": False,
                 "expected_path": str(expected),
                 "source_image_path": str(source_image_path),
+                "flow_url": FLOW_URL,
                 "prompt_text": motion_plan.prompt_text,
                 "negative_prompt_text": motion_plan.negative_prompt_text,
+                "handoff": handoff,
                 "instruction": (
                     "Open Google Flow manually, upload the 9:16 source image, paste the MotionPlan "
                     f"prompt (locked camera, no zoom/pan/text), download the 10-15s clip, and "
                     f"import it here (or drop it at {expected})."
                 ),
-            }
-        elif result.status == "completed":
-            result.response_metadata["provider_mode"] = "manual_assisted_google_flow"
-            result.response_metadata["uses_unofficial_api"] = False
-            result.response_metadata["paid_api_called"] = False
-        return result
+        }
+        if clip_path is not None:
+            raw = output_dir / f'{job_id}_flow_raw{clip_path.suffix.lower()}'
+            shutil.copy2(clip_path, raw)
+            return ProviderGenerationResult(status='completed', raw_video_path=raw,
+                external_task_id=f'flow:{job_id}', response_metadata=metadata)
+        if dry_run and self.allow_dry_run_fixtures:
+            raw = output_dir / f'{job_id}_dryrun_static_fixture.mp4'
+            build_static_test_fixture_video(source_image_path, raw, duration_sec=motion_plan.duration_sec)
+            metadata['warning'] = 'Synthetic static test fixture. Do not publish.'
+            return ProviderGenerationResult(status='completed', raw_video_path=raw,
+                external_task_id=f'dry_run_fixture:{job_id}', is_synthetic_test_fixture=True,
+                response_metadata=metadata)
+        return ProviderGenerationResult(status='awaiting_dropin', response_metadata=metadata)

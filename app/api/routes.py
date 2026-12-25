@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings, get_studio_config
 from app.db.base import utcnow
@@ -39,6 +40,7 @@ from app.schemas.api import (
 )
 from app.schemas.domain import ApprovalDecisionType, JobStatus, WorkflowStage
 from app.services.ambient_audio import scan_ambient_audio_folder
+from app.services.flow_handoff import queue_flow_clip
 from app.services.schedule_service import compute_schedule_status
 from app.storage import get_storage
 from app.storage.local import LocalObjectStorage
@@ -499,6 +501,20 @@ async def upload_manual_clip(
         raise HTTPException(status_code=400, detail=f"Unsupported video extension '{suffix}'.")
 
     settings = get_settings()
+    if job.video_provider == 'google_flow':
+        # The upload is fully received before it is admitted to the Flow queue.
+        with tempfile.TemporaryDirectory() as directory:
+            filename = Path((file.filename or 'clip.mp4').replace('\\', '/')).name
+            uploaded = Path(directory) / filename
+            with uploaded.open('wb') as stream:
+                shutil.copyfileobj(file.file, stream)
+            try:
+                queue_flow_clip(db, settings, job_id, uploaded, received_upload=True)
+            except (ValueError, OSError, TimeoutError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        job = await run_in_threadpool(_orch().advance_until_gate, db, job_id)
+        return _job_summary(db, job)
+
     dropin_dir = settings.resolve_path(settings.manual_clips_dir)
     dropin_dir.mkdir(parents=True, exist_ok=True)
     dest = dropin_dir / f"{job.id}{suffix}"

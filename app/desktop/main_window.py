@@ -3,12 +3,10 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QCloseEvent, QGuiApplication, QPixmap
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QGuiApplication, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -48,12 +46,10 @@ from app.db.models import (
     QualityInspection,
     SourceAsset,
     StageRun,
-    VideoGeneration,
 )
 from app.db.session import get_session_factory
 from app.desktop.theme import create_studio_icon
 from app.desktop.bridge import DesktopTaskRunner
-from app.media.atomic_files import atomic_output
 from app.orchestrator.engine import MasterOrchestrator
 from app.platform.win_startup import (
     build_startup_command,
@@ -65,6 +61,7 @@ from app.platform.win_startup import (
 from app.providers.stock.base import RawPhotoCandidate
 from app.schemas.domain import ApprovalDecisionType, JobStatus, WorkflowStage
 from app.services.ambient_audio import scan_ambient_audio_folder
+from app.services.flow_handoff import FLOW_URL, latest_handoff, queue_flow_clip, verify_handoff
 from app.services.schedule_service import compute_schedule_status
 from app.storage import get_storage
 from app.storage.local import LocalObjectStorage
@@ -410,7 +407,7 @@ class NatureStudioWindow(QMainWindow):
         self.btn_job_approve_src.clicked.connect(lambda: self._job_gate("source", ApprovalDecisionType.APPROVED))
 
         self.btn_job_copy_prompt = QPushButton("Copy Flow Prompt")
-        self.btn_job_copy_prompt.clicked.connect(self._copy_flow_prompt)
+        self.btn_job_copy_prompt.clicked.connect(lambda: self._copy_flow_prompt())
 
         self.btn_job_import_clip = QPushButton("Import Google Flow Clip…")
         self.btn_job_import_clip.setObjectName("primary")
@@ -451,6 +448,18 @@ class NatureStudioWindow(QMainWindow):
             ctrl_row.addWidget(btn)
         ctrl_row.addStretch()
         d_lay.addLayout(ctrl_row)
+
+        flow_row = QHBoxLayout()
+        self.btn_flow_source = QPushButton("Open Source Image")
+        self.btn_flow_source.clicked.connect(self._open_flow_source)
+        self.btn_flow_open = QPushButton("Open Google Flow")
+        self.btn_flow_open.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(FLOW_URL)))
+        self.btn_flow_negative = QPushButton("Copy Negative Prompt")
+        self.btn_flow_negative.clicked.connect(lambda: self._copy_flow_prompt(negative=True))
+        for button in (self.btn_flow_source, self.btn_flow_open, self.btn_flow_negative):
+            flow_row.addWidget(button)
+        flow_row.addStretch()
+        d_lay.addLayout(flow_row)
 
         detail_split = QHBoxLayout()
         self.job_preview_lbl = QLabel("No media preview")
@@ -826,9 +835,13 @@ class NatureStudioWindow(QMainWindow):
                 f"{j.title}  ·  stage={j.current_stage}  ·  status={j.status}  ·  provider={j.video_provider}{err_txt}"
             )
             self.btn_job_approve_src.setEnabled(j.current_stage == WorkflowStage.SOURCE_APPROVAL.value and j.status == JobStatus.AWAITING_APPROVAL.value)
-            self.btn_job_approve_final.setEnabled(j.current_stage == WorkflowStage.HUMAN_APPROVAL.value and j.status == JobStatus.AWAITING_APPROVAL.value)
+            self.btn_job_approve_final.setEnabled(j.current_stage == WorkflowStage.HUMAN_APPROVAL.value and j.status == JobStatus.AWAITING_APPROVAL.value and (j.video_provider != 'google_flow' or bool(qa and qa.passed)))
             self.btn_job_copy_prompt.setEnabled(plan is not None)
-            self.btn_job_import_clip.setEnabled(j.status in (JobStatus.AWAITING_DROPIN.value, JobStatus.FAILED.value, JobStatus.AWAITING_APPROVAL.value))
+            self.btn_job_import_clip.setEnabled(j.video_provider == 'google_flow' and j.status in (JobStatus.AWAITING_DROPIN.value, JobStatus.FAILED.value, JobStatus.AWAITING_APPROVAL.value))
+            _, flow_metadata = latest_handoff(db, j.id)
+            flow_handoff = (flow_metadata or {}).get('handoff')
+            self.btn_flow_source.setEnabled(bool(flow_handoff))
+            self.btn_flow_negative.setEnabled(plan is not None)
             self.btn_job_open_video.setEnabled(bool(j.final_video_storage_key))
 
             preview_key = j.thumbnail_storage_key or (asset.cropped_storage_key if asset else None) or (asset.storage_key if asset else None)
@@ -852,6 +865,7 @@ class NatureStudioWindow(QMainWindow):
                     f"=== GOOGLE FLOW MANUAL PROMPT (NO UNOFFICIAL/PAID API) ===\n"
                     f"{plan.prompt_text}\n\n"
                     f"NEGATIVE PROMPT:\n{plan.negative_prompt_text}\n\n"
+                    f"SOURCE IMAGE:\n{flow_handoff['source_path'] if flow_handoff else 'Handoff not prepared yet'}\n\n"
                     f"EXPECTED DROP-IN:\n{get_settings().resolve_path(get_settings().manual_clips_dir) / (j.id + '.mp4')}\n\n"
                     f"=== FULL MOTION PLAN JSON ===\n{json.dumps(plan.plan_json, indent=2)}"
                 )
@@ -867,14 +881,26 @@ class NatureStudioWindow(QMainWindow):
                 self.stage_runs_table.setItem(r, 3, QTableWidgetItem(sr.status))
                 self.stage_runs_table.setItem(r, 4, QTableWidgetItem(str(sr.duration_ms or "—")))
 
-    def _copy_flow_prompt(self) -> None:
+    def _open_flow_source(self) -> None:
+        if not self._selected_job_id:
+            return
+        job_id = self._selected_job_id
+        def locate():
+            with get_session_factory()() as db:
+                _, metadata = latest_handoff(db, job_id)
+                if not metadata:
+                    raise ValueError('Prepare the Flow handoff first.')
+                return str(verify_handoff(metadata['handoff'], job_id))
+        self._submit(locate, lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
+
+    def _copy_flow_prompt(self, *, negative: bool = False) -> None:
         if not self._selected_job_id:
             return
         with get_session_factory()() as db:
             plan = db.query(MotionPlanRecord).filter_by(job_id=self._selected_job_id).order_by(MotionPlanRecord.version.desc()).first()
             if plan:
-                QGuiApplication.clipboard().setText(plan.prompt_text)
-                self.status_bar.showMessage("Copied Google Flow locked-camera prompt to clipboard.")
+                QGuiApplication.clipboard().setText(plan.negative_prompt_text if negative else plan.prompt_text)
+                self.status_bar.showMessage("Copied Flow prompt to clipboard.")
 
     def _import_flow_clip(self) -> None:
         if not self._selected_job_id:
@@ -887,16 +913,9 @@ class NatureStudioWindow(QMainWindow):
         src = Path(path_str)
         job_id = self._selected_job_id
         def import_clip():
-            dropin_dir = get_settings().resolve_path(get_settings().manual_clips_dir)
-            dest = dropin_dir / f'{job_id}{src.suffix.lower()}'
-            with atomic_output(dest) as temporary:
-                shutil.copy2(src, temporary)
             with get_session_factory()() as db:
-                self._orch().retry_job(db, job_id, from_stage=WorkflowStage.VIDEO_GENERATION.value,
-                                       notes=f'Imported {dest.name}', auto_advance=False)
-                db.add(AuditEvent(job_id=job_id, actor='human', event_type='flow_clip_imported', message=f'Imported {dest.name}'))
-                db.commit()
-            return dest.name
+                queue_flow_clip(db, get_settings(), job_id, src)
+            return src.name
         def imported(name):
             if self.worker.get_snapshot().state == 'stopped':
                 self.worker.start()

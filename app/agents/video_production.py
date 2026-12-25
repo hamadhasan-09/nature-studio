@@ -8,10 +8,12 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings, StudioYamlConfig
 from app.db.base import utcnow
-from app.db.models import AmbientAudioAsset, MotionPlanRecord, ProductionJob, VideoGeneration
+from app.db.models import AmbientAudioAsset, MotionPlanRecord, ProductionJob, SourceAsset, VideoGeneration
 from app.media.ffmpeg_ops import extract_thumbnail, normalize_video_to_spec
 from app.providers.video import build_video_provider
+from app.providers.video.manual import GoogleFlowManualProvider
 from app.schemas.agents import MotionPlan, VideoGenerationOutput
+from app.services.flow_handoff import file_sha256, latest_handoff, prepare_handoff, validate_flow_video, verify_handoff
 from app.storage.base import ObjectStorage
 
 
@@ -35,6 +37,25 @@ class VideoProductionAgent:
         ambient_audio: AmbientAudioAsset | None = None,
     ) -> tuple[VideoGeneration, VideoGenerationOutput]:
         provider = build_video_provider(job.video_provider, self.settings)
+        handoff = None
+        flow_import = None
+        source_path = None
+        clip_path = None
+        if isinstance(provider, GoogleFlowManualProvider):
+            asset = db.get(SourceAsset, job.source_asset_id) if job.source_asset_id else None
+            if not asset:
+                raise ValueError('Google Flow source photograph is missing.')
+            prior, metadata = latest_handoff(db, job.id)
+            handoff = prepare_handoff(self.settings, self.storage, job, asset, motion_plan_record, motion_plan)
+            source_path = verify_handoff(handoff, job.id)
+            if (prior and prior.status == 'awaiting_dropin' and metadata
+                    and metadata['handoff'].get('motion_plan_id') == motion_plan_record.id):
+                flow_import = metadata.get('flow_import')
+            if flow_import:
+                clip_path = Path(flow_import['path'])
+                if flow_import.get('job_id') != job.id or not clip_path.is_file() or file_sha256(clip_path) != flow_import['sha256']:
+                    raise ValueError('Flow clip is missing, changed, or belongs to another job.')
+                validate_flow_video(clip_path)
         vg = VideoGeneration(
             job_id=job.id,
             motion_plan_id=motion_plan_record.id,
@@ -46,14 +67,15 @@ class VideoProductionAgent:
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            src_img = self.storage.get_to_path(cropped_source_key, tmp_dir / "source_9x16.jpg")
-            result = provider.generate(
-                job_id=job.id,
-                source_image_path=src_img,
-                motion_plan=motion_plan,
-                output_dir=tmp_dir / "raw",
-                dry_run=job.dry_run,
-            )
+            src_img = source_path or self.storage.get_to_path(cropped_source_key, tmp_dir / 'source_9x16.jpg')
+            options = dict(job_id=job.id, source_image_path=src_img, motion_plan=motion_plan,
+                           output_dir=tmp_dir / 'raw', dry_run=job.dry_run)
+            if isinstance(provider, GoogleFlowManualProvider):
+                result = provider.generate(**options, handoff=handoff, clip_path=clip_path)
+                if flow_import:
+                    result.response_metadata['flow_import'] = flow_import
+            else:
+                result = provider.generate(**options)
 
             vg.external_task_id = result.external_task_id
             vg.provider_response_json = result.response_metadata
