@@ -15,8 +15,8 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-settings = get_settings()
-db_url = settings.effective_database_url
+connection_override = config.attributes.get("connection")
+db_url = config.attributes.get("database_url") or get_settings().effective_database_url
 config.set_main_option("sqlalchemy.url", db_url.replace("%", "%%"))
 target_metadata = Base.metadata
 
@@ -33,18 +33,30 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+def run_with_connection(connection) -> None:
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        compare_type=True,
+        render_as_batch=connection.dialect.name == "sqlite",
+        transactional_ddl=True,
+    )
+    with context.begin_transaction():
+        context.run_migrations()
+
+
 def run_migrations_online() -> None:
-    connectable = build_engine(settings.effective_database_url)
-    with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-            compare_type=True,
-            render_as_batch=connection.dialect.name == "sqlite",
-        )
-        with context.begin_transaction():
-            context.run_migrations()
-    connectable.dispose()
+    if connection_override is not None:
+        run_with_connection(connection_override)
+        return
+    connectable = build_engine(db_url)
+    try:
+        with connectable.begin() as connection:
+            if connection.dialect.name == "sqlite":
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+            run_with_connection(connection)
+    finally:
+        connectable.dispose()
 
 
 if context.is_offline_mode():

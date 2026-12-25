@@ -9,7 +9,8 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import get_settings
-from app.db.base import Base
+from app.db.migrations import upgrade_database
+from app.db import integrity as _integrity  # noqa: F401 — register session validation
 
 _engine: Engine | None = None
 _SessionLocal: sessionmaker[Session] | None = None
@@ -57,11 +58,7 @@ def get_session_factory() -> sessionmaker[Session]:
 
 
 def init_db() -> None:
-    # Ensure models are imported before creating metadata
-    from app.db import models  # noqa: F401
-
-    engine = get_engine()
-    Base.metadata.create_all(bind=engine)
+    upgrade_database(get_engine())
 
 
 def check_db_health() -> dict[str, Any]:

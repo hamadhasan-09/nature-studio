@@ -85,3 +85,11 @@ database directory. They do not provide distributed locking for remote databases
 4. The background worker checks the clip, normalizes it with FFmpeg and runs OpenCV QA. Review the result and approve export after QA passes. Publishing remains manual.
 
 Handoffs and checksums are saved beside the configured manual clips directory in a `flow/<job_id>/` folder. Originals remain in local object storage. Imports must be newer than their handoff and cannot reuse the same clip content. Google Flow is opened through its public website and requires the user's own access. The studio does not automate sign-in or call a Flow API.
+
+## Database and export integrity
+
+Startup runs Alembic upgrades against the configured database. SQLite remains the default. Back up the local database before upgrading, including its WAL state by using SQLite's backup facility or by closing the application first. Keep media and export backups separately.
+
+Unversioned SQLite schemas from earlier releases are adopted only when their structure matches the initial migration. An unknown schema or failed migration stops startup. Restore a verified backup or review the schema before retrying. The integrity migration retains historical approvals without treating them as checksum-bound. For an unfinished legacy job, use Retry to rerun quality inspection, then approve the current video again.
+
+New exports are staged and verified before their database record is committed. Startup reconciles interrupted publications and marks damaged verified packages invalid. Existing exports remain available as legacy unverified records. An additional package for an approved version requires an explicit request through `MasterOrchestrator.request_additional_export`. Publishing remains manual.

@@ -528,8 +528,8 @@ class NatureStudioWindow(QMainWindow):
         hdr.addWidget(btn_open_exp)
         lay.addLayout(hdr)
 
-        self.exports_table = QTableWidget(0, 5)
-        self.exports_table.setHorizontalHeaderLabels(["Title", "Version", "Platforms", "Fixture?", "Export Directory"])
+        self.exports_table = QTableWidget(0, 6)
+        self.exports_table.setHorizontalHeaderLabels(["Title", "Version", "Platforms", "Fixture?", "Export Directory", "Integrity"])
         self.exports_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.exports_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.exports_table.doubleClicked.connect(self._open_selected_export_dir)
@@ -757,7 +757,7 @@ class NatureStudioWindow(QMainWindow):
             score = f"{'PASS' if qa.passed else 'FAIL'} ({qa.overall_score})" if qa else '-'
             job_rows.append(((j.title + (' [dry-run]' if j.dry_run else ''), j.category, j.current_stage, j.status, j.video_provider, score, j.id[:8]), j.id))
         self._fill_table(self.jobs_table, job_rows, self._selected_job_id)
-        self._fill_table(self.exports_table, [((str((b.manifest_json or {}).get('title') or b.job_id), f'v{b.version}', ', '.join(b.platforms or []), 'YES (do not post)' if ((b.manifest_json or {}).get('video') or {}).get('is_synthetic_test_fixture') else 'No', b.local_export_dir), None) for b in snap.exports])
+        self._fill_table(self.exports_table, [((str((b.manifest_json or {}).get('title') or b.job_id), f'v{b.version}', ', '.join(b.platforms or []), 'YES (do not post)' if ((b.manifest_json or {}).get('video') or {}).get('is_synthetic_test_fixture') else 'No', b.local_export_dir, b.integrity_status or 'legacy unverified'), None) for b in snap.exports])
         self._fill_table(self.audio_table, [((a.title, ', '.join(a.category_tags or []), a.duration_sec, a.license_name), None) for a in snap.audio])
         self.audio_hint_lbl.setText(f"Ambient audio folder: {get_settings().resolve_path(get_settings().ambient_audio_dir)}")
         self._fill_table(self.audit_table, [((e.created_at.isoformat()[:19], e.actor, e.event_type, e.message), None) for e in snap.audit])
@@ -910,7 +910,7 @@ class NatureStudioWindow(QMainWindow):
             f"{j.title}  ·  stage={j.current_stage}  ·  status={j.status}  ·  provider={j.video_provider}{err_txt}"
         )
         self.btn_job_approve_src.setEnabled(j.current_stage == WorkflowStage.SOURCE_APPROVAL.value and j.status == JobStatus.AWAITING_APPROVAL.value)
-        self.btn_job_approve_final.setEnabled(j.current_stage == WorkflowStage.HUMAN_APPROVAL.value and j.status == JobStatus.AWAITING_APPROVAL.value and (j.video_provider != 'google_flow' or bool(qa and qa.passed)))
+        self.btn_job_approve_final.setEnabled(j.current_stage == WorkflowStage.HUMAN_APPROVAL.value and j.status == JobStatus.AWAITING_APPROVAL.value and bool(qa and qa.passed))
         self.btn_job_copy_prompt.setEnabled(plan is not None)
         self.btn_job_import_clip.setEnabled(j.video_provider == 'google_flow' and j.status in (JobStatus.AWAITING_DROPIN.value, JobStatus.FAILED.value, JobStatus.AWAITING_APPROVAL.value))
         flow_handoff = (snap.handoff or {}).get('handoff')
@@ -1034,6 +1034,9 @@ class NatureStudioWindow(QMainWindow):
     def _open_selected_export_dir(self) -> None:
         rows = self.exports_table.selectionModel().selectedRows()
         if rows:
+            if self.exports_table.item(rows[0].row(), 5).text() == 'invalid':
+                self.status_bar.showMessage('This export failed integrity verification.')
+                return
             _open_local_path(self.exports_table.item(rows[0].row(), 4).text())
 
     def _scan_audio(self) -> None:

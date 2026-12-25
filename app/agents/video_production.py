@@ -14,6 +14,7 @@ from app.providers.video import build_video_provider
 from app.providers.video.manual import GoogleFlowManualProvider
 from app.schemas.agents import MotionPlan, VideoGenerationOutput
 from app.services.flow_handoff import file_sha256, latest_handoff, prepare_handoff, validate_flow_video, verify_handoff
+from app.media.image_ops import sha256_file
 from app.storage.base import ObjectStorage
 
 
@@ -132,6 +133,7 @@ class VideoProductionAgent:
             self.storage.put_file(thumb_local, thumb_key, content_type="image/jpeg")
 
             vg.normalized_storage_key = norm_key
+            vg.sha256 = sha256_file(normalized_local)
             vg.thumbnail_storage_key = thumb_key
             vg.duration_sec = probe_info["duration_sec"]
             vg.width = probe_info["width"]

@@ -11,6 +11,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    Index,
     String,
     Text,
     UniqueConstraint,
@@ -211,6 +212,7 @@ class VideoGeneration(Base):
     status: Mapped[str] = mapped_column(String(32), default="pending")  # pending | processing | completed | failed | awaiting_dropin
     raw_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     normalized_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     thumbnail_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     duration_sec: Mapped[float | None] = mapped_column(Float, nullable=True)
     width: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -239,6 +241,7 @@ class QualityInspection(Base):
     video_generation_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("video_generations.id", ondelete="SET NULL"), nullable=True
     )
+    video_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     inspector_backend: Mapped[str] = mapped_column(String(64), default="cv_deterministic")
     passed: Mapped[bool] = mapped_column(Boolean, default=False)
     overall_score: Mapped[float] = mapped_column(Float, default=0.0)
@@ -258,6 +261,13 @@ class ApprovalDecision(Base):
     job_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("production_jobs.id", ondelete="CASCADE"), index=True
     )
+    video_generation_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("video_generations.id"), nullable=True
+    )
+    quality_inspection_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("quality_inspections.id"), nullable=True
+    )
+    video_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     gate: Mapped[str] = mapped_column(String(32))  # source_approval | human_approval
     decision: Mapped[str] = mapped_column(String(24))  # approved | rejected | request_retry
     reviewer: Mapped[str] = mapped_column(String(128), default="human")
@@ -271,12 +281,24 @@ class ExportBundle(Base):
     """Exported platform-ready package (NO auto-publishing in MVP)."""
 
     __tablename__ = "export_bundles"
-    __table_args__ = (UniqueConstraint("job_id", "version", name="uq_export_job_version"),)
+    __table_args__ = (
+        UniqueConstraint("job_id", "version", name="uq_export_job_version"),
+        Index("uq_export_idempotency", "idempotency_key", unique=True),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     job_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("production_jobs.id", ondelete="CASCADE"), index=True
     )
+    video_generation_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("video_generations.id"), nullable=True
+    )
+    approval_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("approval_decisions.id"), nullable=True
+    )
+    video_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    integrity_status: Mapped[str | None] = mapped_column(String(24), nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=1)
     zip_storage_key: Mapped[str] = mapped_column(String(512))
     local_export_dir: Mapped[str] = mapped_column(Text)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -11,6 +12,9 @@ from fastapi.staticfiles import StaticFiles
 from app.api.routes import router as api_router
 from app.config import get_settings
 from app.db.session import init_db
+from app.db.session import get_session_factory
+from app.orchestrator.export_integrity import recover_exports
+from app.storage import get_storage
 
 _PRIMARY_WEB_DIR = Path(__file__).resolve().parent / "web"
 _ARCHIVED_WEB_DIR = Path(__file__).resolve().parent.parent / "archive" / "web_dashboard"
@@ -22,6 +26,9 @@ async def lifespan(_app: FastAPI):
     settings = get_settings()
     settings.ensure_local_dirs()
     init_db()
+    with get_session_factory()() as db:
+        for problem in recover_exports(db, settings, get_storage()):
+            logging.getLogger(__name__).error("Export recovery: %s", problem)
     yield
 
 

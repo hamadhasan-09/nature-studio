@@ -13,9 +13,11 @@ Engineering invariants:
 """
 from __future__ import annotations
 
+import hashlib
 import tempfile
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,7 @@ from app.db.base import utcnow
 from app.db.models import (
     ApprovalDecision,
     AuditEvent,
+    ExportBundle,
     MotionPlanRecord,
     ProductionJob,
     QualityInspection,
@@ -40,9 +43,11 @@ from app.db.models import (
     VideoGeneration,
 )
 from app.orchestrator.exporter import build_export_bundle
+from app.orchestrator.export_integrity import publication_scope, verify_bundle
 from app.schemas.agents import MotionPlan
 from app.schemas.domain import ApprovalDecisionType, JobStatus, RecommendedAction, WorkflowStage
 from app.services.ambient_audio import match_ambient_audio
+from app.services.media_integrity import reviewed_video_hash, storage_sha256
 from app.services.schedule_service import compute_schedule_status
 from app.storage.base import ObjectStorage
 from app.worker.cancellation import WorkInterrupted, cancellation_scope, check_cancelled
@@ -109,13 +114,31 @@ class MasterOrchestrator:
         status: str,
         output_json: dict[str, Any] | None = None,
         error_message: str | None = None,
+        commit: bool = True,
     ) -> None:
         run.status = status
         run.output_json = output_json or {}
         run.error_message = error_message
         run.finished_at = utcnow()
         run.duration_ms = int((time.monotonic() - t0) * 1000)
-        db.commit()
+        if commit:
+            db.commit()
+
+    @contextmanager
+    def _gate_lock(self, db: Session, job_id: str):
+        run_path, guard_path, _ = job_paths(db, job_id)
+        lease = FileLease(run_path)
+        with state_guard(guard_path):
+            if not lease.acquire():
+                raise ValueError("This job is currently being processed.")
+        try:
+            db.expire_all()
+            yield
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            lease.release()
 
     def create_job(
         self,
@@ -407,6 +430,7 @@ class MasterOrchestrator:
         except WorkInterrupted:
             raise
         except Exception as exc:
+            db.rollback()
             self._finish_stage_run(db, run, t0, "failed", error_message=str(exc))
             job.status = JobStatus.FAILED.value
             job.last_error = str(exc)
@@ -422,6 +446,16 @@ class MasterOrchestrator:
         reviewer: str = "human",
         auto_advance: bool = True,
     ) -> ProductionJob:
+        with self._gate_lock(db, job_id):
+            job = self._record_source_approval(db, job_id, decision, notes, reviewer, False)
+        if auto_advance and job.status == JobStatus.PENDING.value:
+            return self.advance_until_gate(db, job_id)
+        return job
+
+    def _record_source_approval(
+        self, db: Session, job_id: str, decision: ApprovalDecisionType,
+        notes: str, reviewer: str, auto_advance: bool,
+    ) -> ProductionJob:
         job = db.get(ProductionJob, job_id)
         if not job:
             raise ValueError(f"Job not found: {job_id}")
@@ -430,6 +464,9 @@ class MasterOrchestrator:
         asset = db.get(SourceAsset, job.source_asset_id) if job.source_asset_id else None
         if not asset:
             raise ValueError("Job has no source asset assigned.")
+        if decision == ApprovalDecisionType.APPROVED:
+            if storage_sha256(self.storage, asset.storage_key) != asset.sha256:
+                raise ValueError("Source photograph checksum changed. Review the source again.")
 
         db.add(ApprovalDecision(
             job_id=job.id,
@@ -510,6 +547,7 @@ class MasterOrchestrator:
         except WorkInterrupted:
             raise
         except Exception as exc:
+            db.rollback()
             self._finish_stage_run(db, run, t0, "failed", error_message=str(exc))
             job.status = JobStatus.FAILED.value
             job.last_error = str(exc)
@@ -575,6 +613,7 @@ class MasterOrchestrator:
         except WorkInterrupted:
             raise
         except Exception as exc:
+            db.rollback()
             self._finish_stage_run(db, run, t0, "failed", error_message=str(exc))
             job.status = JobStatus.FAILED.value
             job.last_error = str(exc)
@@ -601,14 +640,21 @@ class MasterOrchestrator:
         try:
             job.status = JobStatus.RUNNING.value
             db.commit()
+            digest = storage_sha256(self.storage, vg.normalized_storage_key)
+            if vg.sha256 and vg.sha256 != digest:
+                raise ValueError("Video changed since generation. Create a new video version.")
             report = self.quality_inspector.run(
                 vg, asset.cropped_storage_key or asset.storage_key,
                 use_vision=job.video_provider != 'google_flow',
             )
+            if storage_sha256(self.storage, vg.normalized_storage_key) != digest:
+                raise ValueError("Video changed during quality inspection.")
+            vg.sha256 = digest
 
             qi = QualityInspection(
                 job_id=job.id,
                 video_generation_id=vg.id,
+                video_sha256=digest,
                 inspector_backend=report.inspector_backend,
                 passed=report.passed,
                 overall_score=report.overall_score,
@@ -617,7 +663,7 @@ class MasterOrchestrator:
             )
             db.add(qi)
             db.flush()
-            self._finish_stage_run(db, run, t0, "succeeded", report.model_dump())
+            self._finish_stage_run(db, run, t0, "succeeded", report.model_dump(), commit=False)
 
             # Bounded automatic retry if QA recommends retry AND provider is automated (not manual / google_flow drop-in)
             gen_attempts = (job.attempt_counts or {}).get(WorkflowStage.VIDEO_GENERATION.value, 0)
@@ -650,6 +696,7 @@ class MasterOrchestrator:
         except WorkInterrupted:
             raise
         except Exception as exc:
+            db.rollback()
             self._finish_stage_run(db, run, t0, "failed", error_message=str(exc))
             job.status = JobStatus.FAILED.value
             job.last_error = str(exc)
@@ -664,6 +711,16 @@ class MasterOrchestrator:
         reviewer: str = "human",
         auto_advance: bool = True,
     ) -> ProductionJob:
+        with self._gate_lock(db, job_id):
+            job = self._record_human_approval(db, job_id, decision, notes, reviewer)
+        if auto_advance and job.status == JobStatus.PENDING.value:
+            return self.advance_until_gate(db, job_id)
+        return job
+
+    def _record_human_approval(
+        self, db: Session, job_id: str, decision: ApprovalDecisionType,
+        notes: str, reviewer: str,
+    ) -> ProductionJob:
         job = db.get(ProductionJob, job_id)
         if not job:
             raise ValueError(f"Job not found: {job_id}")
@@ -671,11 +728,10 @@ class MasterOrchestrator:
             raise ValueError(f"Job is at stage '{job.current_stage}', not '{WorkflowStage.HUMAN_APPROVAL.value}'.")
 
         review = {}
-        if job.video_provider == 'google_flow' and decision == ApprovalDecisionType.APPROVED:
-            vg, qa = self._current_flow_review(db, job.id)
-            if not vg or not qa or not qa.passed:
-                raise ValueError('Google Flow video must pass quality inspection before approval. Request a new clip.')
-            review = {'video_generation_id': vg.id, 'quality_inspection_id': qa.id}
+        if decision == ApprovalDecisionType.APPROVED:
+            vg, qa = self._current_review(db, job.id)
+            digest = reviewed_video_hash(self.storage, job, vg, qa)
+            review = {'video_generation_id': vg.id, 'quality_inspection_id': qa.id, 'video_sha256': digest}
 
         db.add(ApprovalDecision(
             job_id=job.id,
@@ -683,6 +739,9 @@ class MasterOrchestrator:
             decision=decision.value,
             reviewer=reviewer,
             notes=notes,
+            video_generation_id=review.get('video_generation_id'),
+            quality_inspection_id=review.get('quality_inspection_id'),
+            video_sha256=review.get('video_sha256'),
         ))
         self._audit(
             db, "human_approval_decision",
@@ -694,107 +753,116 @@ class MasterOrchestrator:
             job.current_stage = WorkflowStage.EXPORT.value
             job.status = JobStatus.PENDING.value
             db.commit()
-            return self.advance_until_gate(db, job.id) if auto_advance else job
+            return job
 
         if decision == ApprovalDecisionType.REQUEST_RETRY:
             job.current_stage = WorkflowStage.VIDEO_GENERATION.value
             job.status = JobStatus.PENDING.value
             job.last_error = None
             db.commit()
-            return self.advance_until_gate(db, job.id) if auto_advance else job
+            return job
 
         job.status = JobStatus.CANCELLED.value
         job.last_error = f"Rejected at final approval: {notes}" if notes else "Rejected by human."
         db.commit()
         return job
 
-    def _current_flow_review(self, db: Session, job_id: str):
+    def _current_review(self, db: Session, job_id: str):
         vg = db.query(VideoGeneration).filter_by(job_id=job_id).order_by(
             VideoGeneration.created_at.desc(), VideoGeneration.id.desc()).first()
         if not vg or vg.status != 'completed':
             return None, None
         qa = db.query(QualityInspection).filter_by(job_id=job_id, video_generation_id=vg.id).order_by(
-            QualityInspection.created_at.desc()).first()
+            QualityInspection.created_at.desc(), QualityInspection.id.desc()).first()
         return vg, qa
 
-    def _run_export_stage(self, db: Session, job: ProductionJob) -> None:
-        # Double-check explicit human approval record exists before exporting
-        approved = (
-            db.query(ApprovalDecision)
-            .filter_by(job_id=job.id, gate=WorkflowStage.HUMAN_APPROVAL.value, decision=ApprovalDecisionType.APPROVED.value)
-            .first()
-        )
-        if not approved:
+    def _run_export_stage(self, db: Session, job: ProductionJob, allow_duplicate: bool = False) -> None:
+        current, inspection = self._current_review(db, job.id)
+        approval = db.query(ApprovalDecision).filter_by(
+            job_id=job.id, gate=WorkflowStage.HUMAN_APPROVAL.value
+        ).order_by(ApprovalDecision.decided_at.desc(), ApprovalDecision.id.desc()).first()
+        try:
+            digest = reviewed_video_hash(self.storage, job, current, inspection)
+            if (not approval or approval.decision != ApprovalDecisionType.APPROVED.value
+                    or approval.video_generation_id != current.id
+                    or approval.quality_inspection_id != inspection.id
+                    or approval.video_sha256 != digest):
+                raise ValueError("The current video requires a fresh human approval.")
+        except (ValueError, OSError) as exc:
             job.current_stage = WorkflowStage.HUMAN_APPROVAL.value
             job.status = JobStatus.AWAITING_APPROVAL.value
+            job.last_error = str(exc)
             db.commit()
             return
 
-        if job.video_provider == 'google_flow':
-            current, inspection = self._current_flow_review(db, job.id)
-            decision = db.query(AuditEvent).filter_by(job_id=job.id, event_type='human_approval_decision').order_by(
-                AuditEvent.created_at.desc(), AuditEvent.id.desc()).first()
-            payload = (decision.payload_json or {}) if decision else {}
-            if (not current or not inspection or not inspection.passed or payload.get('decision') != 'approved'
-                    or payload.get('video_generation_id') != current.id
-                    or payload.get('quality_inspection_id') != inspection.id):
-                job.current_stage = WorkflowStage.HUMAN_APPROVAL.value
-                job.status = JobStatus.AWAITING_APPROVAL.value
-                job.last_error = 'The current Flow video requires passing QA and a new human approval.'
-                db.commit()
-                return
-
         asset = db.get(SourceAsset, job.source_asset_id) if job.source_asset_id else None
-        vg = (
-            db.query(VideoGeneration)
-            .filter_by(job_id=job.id, status="completed")
-            .order_by(VideoGeneration.created_at.desc())
-            .first()
-        )
-        qa = (
-            db.query(QualityInspection)
-            .filter_by(job_id=job.id)
-            .order_by(QualityInspection.created_at.desc())
-            .first()
-        )
-        if not asset or not vg:
+        if not asset:
             job.status = JobStatus.FAILED.value
-            job.last_error = "Missing source asset or completed video generation for export."
+            job.last_error = "Source asset is missing."
             db.commit()
             return
 
         run, t0 = self._start_stage_run(
             db, job, WorkflowStage.EXPORT.value, self.name,
-            {"video_generation_id": vg.id, "auto_publish_enabled": False},
+            {"video_generation_id": current.id, "auto_publish_enabled": False},
         )
+        key = hashlib.sha256(f"{job.id}:{current.id}:{digest}".encode()).hexdigest()
         try:
-            bundle = build_export_bundle(
-                db=db, job=job, source_asset=asset, vg=vg, qa=qa,
-                settings=self.settings, studio_cfg=self.studio_cfg, storage=self.storage,
-            )
-            job.export_bundle_id = bundle.id
-            job.status = JobStatus.COMPLETED.value
-            job.last_error = None
-            self._finish_stage_run(db, run, t0, "succeeded", {
-                "export_bundle_id": bundle.id,
-                "version": bundle.version,
-                "zip_storage_key": bundle.zip_storage_key,
-                "local_export_dir": bundle.local_export_dir,
-                "auto_published": False,
-            })
-            self._audit(
-                db, "export_completed",
-                f"Export bundle v{bundle.version} created (manual publishing only).",
-                job_id=job.id, payload={"export_bundle_id": bundle.id},
-            )
-            db.commit()
+            existing = db.query(ExportBundle).filter_by(idempotency_key=key).first()
+            if existing and not allow_duplicate:
+                if existing.integrity_status != "verified":
+                    raise ValueError("Existing export failed integrity checks. Request a replacement explicitly.")
+                verify_bundle(existing, self.storage)
+                job.export_bundle_id = existing.id
+                job.status = JobStatus.COMPLETED.value
+                job.last_error = None
+                self._finish_stage_run(db, run, t0, "succeeded", {
+                    "export_bundle_id": existing.id, "reused": True,
+                }, commit=False)
+                db.commit()
+                return
+
+            from sqlalchemy import func
+            version = (db.query(func.max(ExportBundle.version)).filter_by(job_id=job.id).scalar() or 0) + 1
+            with publication_scope(db, self.settings, self.storage, job.id, version) as publication:
+                bundle = build_export_bundle(
+                    db=db, job=job, source_asset=asset, vg=current, qa=inspection,
+                    settings=self.settings, studio_cfg=self.studio_cfg, storage=self.storage,
+                    publication=publication, approval=approval, idempotency_key=None if allow_duplicate else key,
+                )
+                job.export_bundle_id = bundle.id
+                job.status = JobStatus.COMPLETED.value
+                job.last_error = None
+                self._finish_stage_run(db, run, t0, "succeeded", {
+                    "export_bundle_id": bundle.id, "version": bundle.version,
+                    "zip_storage_key": bundle.zip_storage_key, "local_export_dir": bundle.local_export_dir,
+                    "auto_published": False,
+                }, commit=False)
+                self._audit(db, "export_completed",
+                            f"Export bundle v{bundle.version} created (manual publishing only).",
+                            job_id=job.id, payload={"export_bundle_id": bundle.id})
+                db.commit()
         except WorkInterrupted:
+            db.rollback()
             raise
         except Exception as exc:
-            self._finish_stage_run(db, run, t0, "failed", error_message=str(exc))
+            db.rollback()
+            self._finish_stage_run(db, run, t0, "failed", error_message=str(exc), commit=False)
             job.status = JobStatus.FAILED.value
-            job.last_error = str(exc)
+            job.last_error = f"Export failed: {exc}"
             db.commit()
+
+    def request_additional_export(self, db: Session, job_id: str) -> ProductionJob:
+        """Explicitly request another package for the currently approved video."""
+        with self._gate_lock(db, job_id):
+            job = db.get(ProductionJob, job_id)
+            if not job or job.status != JobStatus.COMPLETED.value:
+                raise ValueError("Only completed jobs can request an additional export.")
+            job.current_stage = WorkflowStage.EXPORT.value
+            self._audit(db, "additional_export_requested", "Human requested an additional export.",
+                        job_id=job.id, actor="human")
+            self._run_export_stage(db, job, allow_duplicate=True)
+            return job
 
     def retry_job(
         self,
@@ -818,6 +886,13 @@ class MasterOrchestrator:
                     raise ValueError(f"Invalid stage: {from_stage}")
                 if video_provider:
                     job.video_provider = video_provider
+                if not from_stage and job.current_stage in (
+                    WorkflowStage.HUMAN_APPROVAL.value, WorkflowStage.EXPORT.value,
+                ):
+                    video, qa = self._current_review(db, job.id)
+                    if video and qa and (not video.sha256 or not qa.video_sha256):
+                        # Legacy reviews are retained, but must be rerun before a new approval.
+                        from_stage = WorkflowStage.QUALITY_INSPECTION.value
                 if from_stage:
                     job.current_stage = from_stage
                 job.status = JobStatus.PENDING.value

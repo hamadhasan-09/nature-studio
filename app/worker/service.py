@@ -204,6 +204,10 @@ class BackgroundWorkerService:
         # Startup restart recovery: any job left in 'running' after crash/reboot returns to 'pending'
         try:
             with session_factory() as db:
+                from app.orchestrator.export_integrity import recover_exports
+                problems = recover_exports(db, settings, storage)
+                if problems:
+                    self._emit_snapshot(last_error="Export recovery: " + "; ".join(problems))
                 recovered = orch.recover_interrupted_jobs(db)
                 if recovered:
                     self._emit_snapshot(recovered_on_start=len(recovered))
