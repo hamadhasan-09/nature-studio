@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import Qt, QSignalBlocker, QTimer, QUrl, Slot
 from PySide6.QtGui import QCloseEvent, QDesktopServices, QGuiApplication, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -26,11 +26,13 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QProgressBar,
     QSplitter,
     QStatusBar,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -50,6 +52,7 @@ from app.db.models import (
 from app.db.session import get_session_factory
 from app.desktop.theme import create_studio_icon
 from app.desktop.bridge import DesktopTaskRunner
+from app.desktop.read_model import DesktopSnapshot, read_desktop_snapshot
 from app.orchestrator.engine import MasterOrchestrator
 from app.platform.win_startup import (
     build_startup_command,
@@ -57,6 +60,7 @@ from app.platform.win_startup import (
     enable_startup,
     is_startup_enabled,
     list_matching_entries,
+    startup_command_valid,
 )
 from app.providers.stock.base import RawPhotoCandidate
 from app.schemas.domain import ApprovalDecisionType, JobStatus, WorkflowStage
@@ -76,7 +80,7 @@ def _open_local_path(path_str: str) -> None:
 
 
 class NewJobDialog(QDialog):
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, sources=()) -> None:
         super().__init__(parent)
         self.setWindowTitle("Create Production Job")
         self.setMinimumWidth(460)
@@ -94,10 +98,9 @@ class NewJobDialog(QDialog):
 
         self.source_combo = QComboBox()
         self.source_combo.addItem("Auto-research from category", None)
-        with get_session_factory()() as db:
-            for a in db.query(SourceAsset).order_by(SourceAsset.created_at.desc()).all():
-                if a.approval_status != "rejected":
-                    self.source_combo.addItem(f"[{a.approval_status}] {a.title} ({a.category})", a.id)
+        for a in sources:
+            if a.approval_status != "rejected":
+                self.source_combo.addItem(f"[{a.approval_status}] {a.title} ({a.category})", a.id)
         form.addRow("Source Photo:", self.source_combo)
 
         self.provider_combo = QComboBox()
@@ -139,7 +142,7 @@ class NewJobDialog(QDialog):
 class NatureStudioWindow(QMainWindow):
     """Native desktop UI; closing hides to tray while BackgroundWorkerService keeps running."""
 
-    def __init__(self, worker: BackgroundWorkerService, on_explicit_quit) -> None:
+    def __init__(self, worker: BackgroundWorkerService, on_explicit_quit, *, defer_refresh: bool = False) -> None:
         super().__init__()
         self.worker = worker
         self.tasks = DesktopTaskRunner(self)
@@ -147,13 +150,19 @@ class NatureStudioWindow(QMainWindow):
         self._allow_quit = False
         self._selected_job_id: str | None = None
         self._selected_source_id: str | None = None
+        self._snapshot = DesktopSnapshot()
+        self._refresh_inflight = False
+        self._refresh_again = False
+        self._tray_available = True
+        self._desktop_ready = not defer_refresh
 
         self.setWindowTitle("Nature Studio — Desktop Production Studio")
         self.setWindowIcon(create_studio_icon())
         self.resize(1280, 820)
 
         self._build_ui()
-        self.refresh_all()
+        if self._desktop_ready:
+            self.refresh_all()
 
         # Lightweight periodic refresh so UI mirrors background worker changes automatically
         self._refresh_timer = QTimer(self)
@@ -217,15 +226,31 @@ class NatureStudioWindow(QMainWindow):
         self.btn_stop_worker.clicked.connect(self._stop_worker)
         header.addWidget(self.btn_stop_worker)
 
+        self.worker_menu_button = QToolButton()
+        self.worker_menu_button.setText("Worker Menu")
+        self.worker_menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.worker_menu_button.setEnabled(False)
+        header.addWidget(self.worker_menu_button)
+
         btn_refresh = QPushButton("Refresh")
         btn_refresh.clicked.connect(self.refresh_all)
         header.addWidget(btn_refresh)
 
-        btn_new = QPushButton("+ New Job")
-        btn_new.setObjectName("primary")
-        btn_new.clicked.connect(self._open_new_job_dialog)
-        header.addWidget(btn_new)
+        self.btn_new_job = QPushButton("+ New Job")
+        self.btn_new_job.setObjectName("primary")
+        self.btn_new_job.clicked.connect(self._open_new_job_dialog)
+        header.addWidget(self.btn_new_job)
+        btn_exit = QPushButton("Exit Studio")
+        btn_exit.clicked.connect(self._on_explicit_quit)
+        header.addWidget(btn_exit)
         root.addLayout(header)
+
+        self.worker_progress = QProgressBar()
+        self.worker_progress.setTextVisible(False)
+        self.worker_progress.setRange(0, 1)
+        self.worker_progress.setValue(0)
+        self.worker_progress.setMaximumHeight(5)
+        root.addWidget(self.worker_progress)
 
         # Main tabs
         self.tabs = QTabWidget()
@@ -349,16 +374,18 @@ class NatureStudioWindow(QMainWindow):
         left_lay.addWidget(self.sources_table)
 
         s_btns = QHBoxLayout()
-        b_app = QPushButton("Approve Source")
-        b_app.setObjectName("primary")
-        b_app.clicked.connect(lambda: self._decide_selected_source(ApprovalDecisionType.APPROVED))
-        b_rej = QPushButton("Reject Source")
-        b_rej.setObjectName("danger")
-        b_rej.clicked.connect(lambda: self._decide_selected_source(ApprovalDecisionType.REJECTED))
+        self.btn_source_approve = QPushButton("Approve Source")
+        self.btn_source_approve.setObjectName("primary")
+        self.btn_source_approve.clicked.connect(lambda: self._decide_selected_source(ApprovalDecisionType.APPROVED))
+        self.btn_source_reject = QPushButton("Reject Source")
+        self.btn_source_reject.setObjectName("danger")
+        self.btn_source_reject.clicked.connect(lambda: self._decide_selected_source(ApprovalDecisionType.REJECTED))
+        self.btn_source_approve.setEnabled(False)
+        self.btn_source_reject.setEnabled(False)
         b_dir = QPushButton("Open Photos Inbox")
         b_dir.clicked.connect(lambda: _open_local_path(str(get_settings().resolve_path(get_settings().photos_inbox_dir))))
-        s_btns.addWidget(b_app)
-        s_btns.addWidget(b_rej)
+        s_btns.addWidget(self.btn_source_approve)
+        s_btns.addWidget(self.btn_source_reject)
         s_btns.addWidget(b_dir)
         s_btns.addStretch()
         left_lay.addLayout(s_btns)
@@ -549,6 +576,9 @@ class NatureStudioWindow(QMainWindow):
         s_lay.addWidget(self.chk_win_startup)
         s_lay.addWidget(self.startup_cmd_lbl)
         s_lay.addWidget(self.startup_entries_lbl)
+        repair = QPushButton("Repair Startup Registration")
+        repair.clicked.connect(lambda: self._toggle_win_startup(True))
+        s_lay.addWidget(repair)
         lay.addWidget(startup_box)
 
         cfg_box = QGroupBox("Backend Configuration (Local Defaults · Optional Cloud)")
@@ -574,8 +604,22 @@ class NatureStudioWindow(QMainWindow):
             event.accept()
             return
         event.ignore()
-        self.hide()
-        self.status_bar.showMessage("Minimized to system tray — background worker continues running.")
+        if self._tray_available:
+            self.hide()
+            self.status_bar.showMessage("Minimized to system tray — background worker continues running.")
+        else:
+            self.showMinimized()
+            self.status_bar.showMessage("System tray unavailable. Studio is minimized to the taskbar.")
+
+    def set_tray_available(self, available: bool) -> None:
+        self._tray_available = available
+        if not available and not self.isVisible():
+            self.showNormal()
+            self.status_bar.showMessage("System tray unavailable. Studio remains open.")
+
+    def set_worker_menu(self, menu) -> None:
+        self.worker_menu_button.setMenu(menu)
+        self.worker_menu_button.setEnabled(self._desktop_ready)
 
     def prepare_for_quit(self) -> None:
         self._allow_quit = True
@@ -583,6 +627,7 @@ class NatureStudioWindow(QMainWindow):
         self.tasks.begin_shutdown()
 
     # ---------------- Worker snapshot updates ----------------
+    @Slot(object)
     def apply_worker_snapshot(self, snap: WorkerSnapshot) -> None:
         if snap.state == "running":
             self.worker_badge.setObjectName("badgeOk")
@@ -603,6 +648,9 @@ class NatureStudioWindow(QMainWindow):
         elif snap.pending_count:
             txt += f" · {snap.pending_count} pending"
         self.worker_badge.setText(txt)
+        self.worker_progress.setRange(0, 0 if snap.active_job_id else 1)
+        if not snap.active_job_id:
+            self.worker_progress.setValue(0)
         if snap.last_error:
             self.status_bar.showMessage(f"Worker error: {snap.last_error}")
 
@@ -622,85 +670,126 @@ class NatureStudioWindow(QMainWindow):
     # ---------------- Data refresh ----------------
     def refresh_light(self) -> None:
         self.apply_worker_snapshot(self.worker.get_snapshot())
-        self._load_overview()
-        if self.tabs.currentIndex() == 2:
-            self._load_jobs()
+        if self._desktop_ready and self.isVisible() and not self.isMinimized():
+            self._request_refresh()
 
     def refresh_all(self) -> None:
         self.apply_worker_snapshot(self.worker.get_snapshot())
-        self._load_overview()
-        self._load_sources()
-        self._load_jobs()
-        self._load_exports()
-        self._load_audio()
-        self._load_settings_and_audit()
+        if self._desktop_ready:
+            self._request_refresh()
 
-    def _load_overview(self) -> None:
-        sched = compute_schedule_status()
-        self.sched_lbl.setText(
-            f"Daily slot: {sched['daily_post_time']} ({sched['timezone']}) · "
-            f"Approval window: {sched['approval_lead_minutes'][0]}–{sched['approval_lead_minutes'][1]} min prior · "
-            f"State: {sched['state'].replace('_', ' ')}"
-        )
-        with get_session_factory()() as db:
-            total_s = db.query(SourceAsset).count()
-            app_s = db.query(SourceAsset).filter_by(approval_status="approved").count()
-            pend_s = db.query(SourceAsset).filter_by(approval_status="pending").count()
-            app_j = db.query(ProductionJob).filter_by(status=JobStatus.AWAITING_APPROVAL.value).count()
-            drop_j = db.query(ProductionJob).filter_by(status=JobStatus.AWAITING_DROPIN.value).count()
-            exp_c = db.query(ExportBundle).count()
-            fail_j = db.query(ProductionJob).filter_by(status=JobStatus.FAILED.value).count()
-            self.stat_labels["sources"].setText(f"{app_s} / {total_s}")
-            self.stat_labels["pending_sources"].setText(str(pend_s))
-            self.stat_labels["approvals"].setText(str(app_j))
-            self.stat_labels["dropins"].setText(str(drop_j))
-            self.stat_labels["exports"].setText(str(exp_c))
-            self.stat_labels["failed"].setText(str(fail_j))
+    def mark_desktop_ready(self) -> None:
+        self._desktop_ready = True
+        self.tabs.setEnabled(True)
+        self.btn_new_job.setEnabled(True)
+        self.btn_pause_resume.setEnabled(True)
+        self.worker_menu_button.setEnabled(self.worker_menu_button.menu() is not None)
+        self.status_bar.showMessage('Studio ready.')
+        self.refresh_all()
 
-            q_jobs = db.query(ProductionJob).filter(
-                ProductionJob.status.in_([JobStatus.AWAITING_APPROVAL.value, JobStatus.AWAITING_DROPIN.value])
-            ).order_by(ProductionJob.updated_at.desc()).all()
-            self.queue_table.setRowCount(len(q_jobs))
-            for r, j in enumerate(q_jobs):
-                gate = "Google Flow Drop-In" if j.status == JobStatus.AWAITING_DROPIN.value else j.current_stage.replace("_", " ").title()
-                self.queue_table.setItem(r, 0, QTableWidgetItem(gate))
-                self.queue_table.setItem(r, 1, QTableWidgetItem(j.title))
-                self.queue_table.setItem(r, 2, QTableWidgetItem(j.category))
-                self.queue_table.setItem(r, 3, QTableWidgetItem(j.id))
+    def show_initializing(self) -> None:
+        self.tabs.setEnabled(False)
+        self.btn_new_job.setEnabled(False)
+        self.btn_pause_resume.setEnabled(False)
+        self.btn_stop_worker.setEnabled(False)
+        self.status_bar.showMessage('Starting Studio in the background...')
 
-    def _load_sources(self) -> None:
-        with get_session_factory()() as db:
-            assets = db.query(SourceAsset).order_by(SourceAsset.created_at.desc()).all()
-            self.sources_table.setRowCount(len(assets))
-            for r, a in enumerate(assets):
-                it = QTableWidgetItem(a.title)
-                it.setData(Qt.ItemDataRole.UserRole, a.id)
-                self.sources_table.setItem(r, 0, it)
-                self.sources_table.setItem(r, 1, QTableWidgetItem(a.category))
-                self.sources_table.setItem(r, 2, QTableWidgetItem(a.origin))
-                self.sources_table.setItem(r, 3, QTableWidgetItem(f"{a.width}x{a.height}"))
-                self.sources_table.setItem(r, 4, QTableWidgetItem(a.approval_status))
+    def _request_refresh(self) -> None:
+        if self._refresh_inflight:
+            self._refresh_again = True
+            return
+        self._refresh_inflight = True
+        job_id, source_id = self._selected_job_id, self._selected_source_id
+        def finish(snapshot):
+            self._refresh_inflight = False
+            if (job_id, source_id) == (self._selected_job_id, self._selected_source_id):
+                self._snapshot = snapshot
+                self._render_snapshot()
+            else:
+                self._refresh_again = True
+            if self._refresh_again:
+                self._refresh_again = False
+                self._request_refresh()
+        def failed(message):
+            self._refresh_inflight = False
+            self.status_bar.showMessage(f'Desktop refresh failed: {message}')
+            if self._refresh_again:
+                self._refresh_again = False
+                self._request_refresh()
+        self.tasks.submit(lambda: read_desktop_snapshot(job_id, source_id), finish, failed)
+
+    @staticmethod
+    def _fill_table(table, rows, selected_id=None):
+        blocker = QSignalBlocker(table)
+        table.setRowCount(len(rows))
+        for index, (values, item_id) in enumerate(rows):
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                if column == 0 and item_id is not None:
+                    item.setData(Qt.ItemDataRole.UserRole, item_id)
+                table.setItem(index, column, item)
+            if item_id is not None and item_id == selected_id:
+                table.selectRow(index)
+        del blocker
+
+    def _render_snapshot(self) -> None:
+        snap = self._snapshot
+        sched = snap.schedule
+        self.sched_lbl.setText(f"Daily slot: {sched['daily_post_time']} ({sched['timezone']})  |  State: {sched['state']}")
+        counts = {
+            'sources': f"{sum(a.approval_status == 'approved' for a in snap.sources)} / {len(snap.sources)}",
+            'pending_sources': sum(a.approval_status == 'pending' for a in snap.sources),
+            'approvals': sum(j.status == JobStatus.AWAITING_APPROVAL.value for j in snap.jobs),
+            'dropins': sum(j.status == JobStatus.AWAITING_DROPIN.value for j in snap.jobs),
+            'exports': len(snap.exports),
+            'failed': sum(j.status == JobStatus.FAILED.value for j in snap.jobs),
+        }
+        for key, value in counts.items():
+            self.stat_labels[key].setText(str(value))
+        queue = [j for j in snap.jobs if j.status in (JobStatus.AWAITING_APPROVAL.value, JobStatus.AWAITING_DROPIN.value)]
+        selected_queue = self.queue_table.selectedItems()
+        queue_id = selected_queue[0].data(Qt.ItemDataRole.UserRole) if selected_queue else None
+        self._fill_table(self.queue_table, [((('Google Flow Drop-In' if j.status == JobStatus.AWAITING_DROPIN.value else j.current_stage.replace('_', ' ').title()), j.title, j.category, j.id), j.id) for j in queue], queue_id)
+        self._fill_table(self.sources_table, [((a.title, a.category, a.origin, f'{a.width}x{a.height}', a.approval_status), a.id) for a in snap.sources], self._selected_source_id)
+        job_rows = []
+        for j in snap.jobs:
+            qa = snap.qa.get(j.id)
+            score = f"{'PASS' if qa.passed else 'FAIL'} ({qa.overall_score})" if qa else '-'
+            job_rows.append(((j.title + (' [dry-run]' if j.dry_run else ''), j.category, j.current_stage, j.status, j.video_provider, score, j.id[:8]), j.id))
+        self._fill_table(self.jobs_table, job_rows, self._selected_job_id)
+        self._fill_table(self.exports_table, [((str((b.manifest_json or {}).get('title') or b.job_id), f'v{b.version}', ', '.join(b.platforms or []), 'YES (do not post)' if ((b.manifest_json or {}).get('video') or {}).get('is_synthetic_test_fixture') else 'No', b.local_export_dir), None) for b in snap.exports])
+        self._fill_table(self.audio_table, [((a.title, ', '.join(a.category_tags or []), a.duration_sec, a.license_name), None) for a in snap.audio])
+        self.audio_hint_lbl.setText(f"Ambient audio folder: {get_settings().resolve_path(get_settings().ambient_audio_dir)}")
+        self._fill_table(self.audit_table, [((e.created_at.isoformat()[:19], e.actor, e.event_type, e.message), None) for e in snap.audit])
+        self._load_settings_status()
+        self._render_source_preview()
+        if snap.job_id == self._selected_job_id:
+            self._render_job_detail(self._selected_job_id)
 
     def _on_source_selected(self) -> None:
         rows = self.sources_table.selectionModel().selectedRows()
-        if not rows:
+        if rows:
+            self._selected_source_id = self.sources_table.item(rows[0].row(), 0).data(Qt.ItemDataRole.UserRole)
+            self.btn_source_approve.setEnabled(False)
+            self.btn_source_reject.setEnabled(False)
+            self.source_preview_lbl.setText("Loading preview...")
+            self._request_refresh()
+
+    def _render_source_preview(self) -> None:
+        snap = self._snapshot
+        asset = next((a for a in snap.sources if a.id == self._selected_source_id), None)
+        if not asset or snap.source_id != asset.id:
             return
-        asset_id = self.sources_table.item(rows[0].row(), 0).data(Qt.ItemDataRole.UserRole)
-        self._selected_source_id = asset_id
-        with get_session_factory()() as db:
-            a = db.get(SourceAsset, asset_id)
-            if not a:
-                return
-            img_path = self._resolve_storage_preview(a.cropped_storage_key or a.storage_key)
-            if img_path:
-                pix = QPixmap(str(img_path)).scaled(240, 360, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                self.source_preview_lbl.setPixmap(pix)
-            else:
-                self.source_preview_lbl.setText("Preview unavailable (non-local storage)")
-            self.source_meta_lbl.setText(
-                f"Origin: {a.origin} | License: {a.license_name}\n"
-                f"Verified real: {a.authenticity_verified} | AI: {a.is_ai_generated}"
-            )
+        self.btn_source_approve.setEnabled(True)
+        self.btn_source_reject.setEnabled(True)
+        if not snap.source_preview.isNull():
+            self.source_preview_lbl.setPixmap(QPixmap.fromImage(snap.source_preview))
+        else:
+            self.source_preview_lbl.setText('Preview unavailable')
+        self.source_meta_lbl.setText(
+            f"Origin: {asset.origin} | License: {asset.license_name}\n"
+            f"Verified real: {asset.authenticity_verified} | AI: {asset.is_ai_generated}"
+        )
 
     def _decide_selected_source(self, decision: ApprovalDecisionType) -> None:
         if not self._selected_source_id:
@@ -764,7 +853,7 @@ class NatureStudioWindow(QMainWindow):
         self._submit(ingest, imported)
 
     def _open_new_job_dialog(self) -> None:
-        dlg = NewJobDialog(self)
+        dlg = NewJobDialog(self, self._snapshot.sources)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         vals = dlg.values()
@@ -772,114 +861,96 @@ class NatureStudioWindow(QMainWindow):
             with get_session_factory()() as db:
                 return self._orch().create_job(db, auto_advance=False, **vals).id
         def queued(job_id):
-            self._selected_job_id = job_id
+            self._select_job(job_id)
             if self.worker.get_snapshot().state == 'stopped':
                 self.worker.start()
             self.tabs.setCurrentIndex(2)
             self.status_bar.showMessage(f"Queued job '{vals['title']}' for background worker.")
         self._submit(create, queued)
 
-    def _load_jobs(self) -> None:
-        with get_session_factory()() as db:
-            jobs = db.query(ProductionJob).order_by(ProductionJob.created_at.desc()).all()
-            self.jobs_table.setRowCount(len(jobs))
-            selected_row = -1
-            for r, j in enumerate(jobs):
-                qa = db.query(QualityInspection).filter_by(job_id=j.id).order_by(QualityInspection.created_at.desc()).first()
-                qa_str = "—" if not qa else f"{'PASS' if qa.passed else 'FAIL'} ({qa.overall_score})"
-                it = QTableWidgetItem(j.title + (" [dry-run]" if j.dry_run else ""))
-                it.setData(Qt.ItemDataRole.UserRole, j.id)
-                self.jobs_table.setItem(r, 0, it)
-                self.jobs_table.setItem(r, 1, QTableWidgetItem(j.category))
-                self.jobs_table.setItem(r, 2, QTableWidgetItem(j.current_stage))
-                self.jobs_table.setItem(r, 3, QTableWidgetItem(j.status))
-                self.jobs_table.setItem(r, 4, QTableWidgetItem(j.video_provider))
-                self.jobs_table.setItem(r, 5, QTableWidgetItem(qa_str))
-                self.jobs_table.setItem(r, 6, QTableWidgetItem(j.id[:8]))
-                if j.id == self._selected_job_id:
-                    selected_row = r
-            if selected_row >= 0:
-                self._render_job_detail(self._selected_job_id)
-
     def _open_selected_queue_job(self) -> None:
         rows = self.queue_table.selectionModel().selectedRows()
         if not rows:
             return
         job_id = self.queue_table.item(rows[0].row(), 3).text()
-        self._selected_job_id = job_id
+        self._select_job(job_id)
         self.tabs.setCurrentIndex(2)
-        self._render_job_detail(job_id)
 
     def _on_job_selected(self) -> None:
         rows = self.jobs_table.selectionModel().selectedRows()
         if not rows:
             return
         job_id = self.jobs_table.item(rows[0].row(), 0).data(Qt.ItemDataRole.UserRole)
+        self._select_job(job_id)
+
+    def _select_job(self, job_id: str) -> None:
         self._selected_job_id = job_id
-        self._render_job_detail(job_id)
+        self.job_detail_header.setText("Loading selected job...")
+        self.job_preview_lbl.setText("Loading preview...")
+        for button in (self.btn_job_approve_src, self.btn_job_approve_final, self.btn_job_copy_prompt,
+                       self.btn_job_import_clip, self.btn_job_pause, self.btn_job_resume,
+                       self.btn_job_stop, self.btn_job_retry, self.btn_job_open_video,
+                       self.btn_flow_source, self.btn_flow_negative):
+            button.setEnabled(False)
+        self._request_refresh()
 
     def _render_job_detail(self, job_id: str | None) -> None:
-        if not job_id:
+        snap = self._snapshot
+        if not job_id or snap.job_id != job_id:
             return
-        with get_session_factory()() as db:
-            j = db.get(ProductionJob, job_id)
-            if not j:
-                return
-            asset = db.get(SourceAsset, j.source_asset_id) if j.source_asset_id else None
-            plan = db.query(MotionPlanRecord).filter_by(job_id=j.id).order_by(MotionPlanRecord.version.desc()).first()
-            qa = db.query(QualityInspection).filter_by(job_id=j.id).order_by(QualityInspection.created_at.desc()).first()
-            runs = db.query(StageRun).filter_by(job_id=j.id).order_by(StageRun.started_at.asc()).all()
+        j = next((item for item in snap.jobs if item.id == job_id), None)
+        if not j:
+            return
+        plan, qa, runs = snap.plan, snap.qa.get(job_id), snap.runs
+        for button in (self.btn_job_pause, self.btn_job_resume, self.btn_job_stop, self.btn_job_retry):
+            button.setEnabled(True)
 
-            err_txt = f" | Last error: {j.last_error}" if j.last_error else ""
-            self.job_detail_header.setText(
-                f"{j.title}  ·  stage={j.current_stage}  ·  status={j.status}  ·  provider={j.video_provider}{err_txt}"
+        err_txt = f" | Last error: {j.last_error}" if j.last_error else ""
+        self.job_detail_header.setText(
+            f"{j.title}  ·  stage={j.current_stage}  ·  status={j.status}  ·  provider={j.video_provider}{err_txt}"
+        )
+        self.btn_job_approve_src.setEnabled(j.current_stage == WorkflowStage.SOURCE_APPROVAL.value and j.status == JobStatus.AWAITING_APPROVAL.value)
+        self.btn_job_approve_final.setEnabled(j.current_stage == WorkflowStage.HUMAN_APPROVAL.value and j.status == JobStatus.AWAITING_APPROVAL.value and (j.video_provider != 'google_flow' or bool(qa and qa.passed)))
+        self.btn_job_copy_prompt.setEnabled(plan is not None)
+        self.btn_job_import_clip.setEnabled(j.video_provider == 'google_flow' and j.status in (JobStatus.AWAITING_DROPIN.value, JobStatus.FAILED.value, JobStatus.AWAITING_APPROVAL.value))
+        flow_handoff = (snap.handoff or {}).get('handoff')
+        self.btn_flow_source.setEnabled(bool(flow_handoff))
+        self.btn_flow_negative.setEnabled(plan is not None)
+        self.btn_job_open_video.setEnabled(bool(j.final_video_storage_key))
+
+        if not snap.job_preview.isNull():
+            self.job_preview_lbl.setPixmap(QPixmap.fromImage(snap.job_preview))
+        else:
+            self.job_preview_lbl.setText("No media preview")
+
+        checks = (qa.report_json or {}).get("checks", []) if qa else []
+        self.qa_table.setRowCount(len(checks))
+        for r, c in enumerate(checks):
+            self.qa_table.setItem(r, 0, QTableWidgetItem(str(c.get("name"))))
+            self.qa_table.setItem(r, 1, QTableWidgetItem("PASS" if c.get("passed") else "FAIL"))
+            self.qa_table.setItem(r, 2, QTableWidgetItem(str(c.get("measured"))))
+            self.qa_table.setItem(r, 3, QTableWidgetItem(str(c.get("threshold"))))
+
+        if plan:
+            handoff = (
+                f"=== GOOGLE FLOW MANUAL PROMPT (NO UNOFFICIAL/PAID API) ===\n"
+                f"{plan.prompt_text}\n\n"
+                f"NEGATIVE PROMPT:\n{plan.negative_prompt_text}\n\n"
+                f"SOURCE IMAGE:\n{flow_handoff['source_path'] if flow_handoff else 'Handoff not prepared yet'}\n\n"
+                f"EXPECTED DROP-IN:\n{get_settings().resolve_path(get_settings().manual_clips_dir) / (j.id + '.mp4')}\n\n"
+                f"=== FULL MOTION PLAN JSON ===\n{json.dumps(plan.plan_json, indent=2)}"
             )
-            self.btn_job_approve_src.setEnabled(j.current_stage == WorkflowStage.SOURCE_APPROVAL.value and j.status == JobStatus.AWAITING_APPROVAL.value)
-            self.btn_job_approve_final.setEnabled(j.current_stage == WorkflowStage.HUMAN_APPROVAL.value and j.status == JobStatus.AWAITING_APPROVAL.value and (j.video_provider != 'google_flow' or bool(qa and qa.passed)))
-            self.btn_job_copy_prompt.setEnabled(plan is not None)
-            self.btn_job_import_clip.setEnabled(j.video_provider == 'google_flow' and j.status in (JobStatus.AWAITING_DROPIN.value, JobStatus.FAILED.value, JobStatus.AWAITING_APPROVAL.value))
-            _, flow_metadata = latest_handoff(db, j.id)
-            flow_handoff = (flow_metadata or {}).get('handoff')
-            self.btn_flow_source.setEnabled(bool(flow_handoff))
-            self.btn_flow_negative.setEnabled(plan is not None)
-            self.btn_job_open_video.setEnabled(bool(j.final_video_storage_key))
+            self.prompt_text_view.setPlainText(handoff)
+        else:
+            self.prompt_text_view.setPlainText("Motion plan not generated yet.")
 
-            preview_key = j.thumbnail_storage_key or (asset.cropped_storage_key if asset else None) or (asset.storage_key if asset else None)
-            prev_path = self._resolve_storage_preview(preview_key)
-            if prev_path:
-                pix = QPixmap(str(prev_path)).scaled(200, 290, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                self.job_preview_lbl.setPixmap(pix)
-            else:
-                self.job_preview_lbl.setText("No media preview")
-
-            checks = (qa.report_json or {}).get("checks", []) if qa else []
-            self.qa_table.setRowCount(len(checks))
-            for r, c in enumerate(checks):
-                self.qa_table.setItem(r, 0, QTableWidgetItem(str(c.get("name"))))
-                self.qa_table.setItem(r, 1, QTableWidgetItem("PASS" if c.get("passed") else "FAIL"))
-                self.qa_table.setItem(r, 2, QTableWidgetItem(str(c.get("measured"))))
-                self.qa_table.setItem(r, 3, QTableWidgetItem(str(c.get("threshold"))))
-
-            if plan:
-                handoff = (
-                    f"=== GOOGLE FLOW MANUAL PROMPT (NO UNOFFICIAL/PAID API) ===\n"
-                    f"{plan.prompt_text}\n\n"
-                    f"NEGATIVE PROMPT:\n{plan.negative_prompt_text}\n\n"
-                    f"SOURCE IMAGE:\n{flow_handoff['source_path'] if flow_handoff else 'Handoff not prepared yet'}\n\n"
-                    f"EXPECTED DROP-IN:\n{get_settings().resolve_path(get_settings().manual_clips_dir) / (j.id + '.mp4')}\n\n"
-                    f"=== FULL MOTION PLAN JSON ===\n{json.dumps(plan.plan_json, indent=2)}"
-                )
-                self.prompt_text_view.setPlainText(handoff)
-            else:
-                self.prompt_text_view.setPlainText("Motion plan not generated yet.")
-
-            self.stage_runs_table.setRowCount(len(runs))
-            for r, sr in enumerate(runs):
-                self.stage_runs_table.setItem(r, 0, QTableWidgetItem(sr.stage))
-                self.stage_runs_table.setItem(r, 1, QTableWidgetItem(sr.agent_name))
-                self.stage_runs_table.setItem(r, 2, QTableWidgetItem(f"#{sr.attempt}"))
-                self.stage_runs_table.setItem(r, 3, QTableWidgetItem(sr.status))
-                self.stage_runs_table.setItem(r, 4, QTableWidgetItem(str(sr.duration_ms or "—")))
+        self.stage_runs_table.setRowCount(len(runs))
+        for r, sr in enumerate(runs):
+            self.stage_runs_table.setItem(r, 0, QTableWidgetItem(sr.stage))
+            self.stage_runs_table.setItem(r, 1, QTableWidgetItem(sr.agent_name))
+            self.stage_runs_table.setItem(r, 2, QTableWidgetItem(f"#{sr.attempt}"))
+            self.stage_runs_table.setItem(r, 3, QTableWidgetItem(sr.status))
+            self.stage_runs_table.setItem(r, 4, QTableWidgetItem(str(sr.duration_ms or "—")))
 
     def _open_flow_source(self) -> None:
         if not self._selected_job_id:
@@ -894,13 +965,10 @@ class NatureStudioWindow(QMainWindow):
         self._submit(locate, lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
 
     def _copy_flow_prompt(self, *, negative: bool = False) -> None:
-        if not self._selected_job_id:
-            return
-        with get_session_factory()() as db:
-            plan = db.query(MotionPlanRecord).filter_by(job_id=self._selected_job_id).order_by(MotionPlanRecord.version.desc()).first()
-            if plan:
-                QGuiApplication.clipboard().setText(plan.negative_prompt_text if negative else plan.prompt_text)
-                self.status_bar.showMessage("Copied Flow prompt to clipboard.")
+        plan = self._snapshot.plan
+        if plan and self._snapshot.job_id == self._selected_job_id:
+            QGuiApplication.clipboard().setText(plan.negative_prompt_text if negative else plan.prompt_text)
+            self.status_bar.showMessage("Copied Flow prompt to clipboard.")
 
     def _import_flow_clip(self) -> None:
         if not self._selected_job_id:
@@ -953,40 +1021,20 @@ class NatureStudioWindow(QMainWindow):
     def _open_job_video(self) -> None:
         if not self._selected_job_id:
             return
-        with get_session_factory()() as db:
-            j = db.get(ProductionJob, self._selected_job_id)
-            p = self._resolve_storage_preview(j.final_video_storage_key if j else None)
-            if p and hasattr(os, "startfile"):
-                os.startfile(str(p))  # type: ignore[attr-defined]
-
-    def _load_exports(self) -> None:
-        with get_session_factory()() as db:
-            bundles = db.query(ExportBundle).order_by(ExportBundle.created_at.desc()).all()
-            self.exports_table.setRowCount(len(bundles))
-            for r, b in enumerate(bundles):
-                m = b.manifest_json or {}
-                is_fix = bool((m.get("video") or {}).get("is_synthetic_test_fixture", False))
-                self.exports_table.setItem(r, 0, QTableWidgetItem(str(m.get("title") or b.job_id)))
-                self.exports_table.setItem(r, 1, QTableWidgetItem(f"v{b.version}"))
-                self.exports_table.setItem(r, 2, QTableWidgetItem(", ".join(b.platforms or [])))
-                self.exports_table.setItem(r, 3, QTableWidgetItem("YES (do not post)" if is_fix else "No"))
-                self.exports_table.setItem(r, 4, QTableWidgetItem(b.local_export_dir))
+        job_id = self._selected_job_id
+        def locate():
+            with get_session_factory()() as db:
+                job = db.get(ProductionJob, job_id)
+                path = self._resolve_storage_preview(job.final_video_storage_key if job else None)
+                if not path:
+                    raise ValueError('Video is not available in local storage.')
+                return str(path)
+        self._submit(locate, lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
 
     def _open_selected_export_dir(self) -> None:
         rows = self.exports_table.selectionModel().selectedRows()
         if rows:
             _open_local_path(self.exports_table.item(rows[0].row(), 4).text())
-
-    def _load_audio(self) -> None:
-        self.audio_hint_lbl.setText(f"Ambient audio folder: {get_settings().resolve_path(get_settings().ambient_audio_dir)}")
-        with get_session_factory()() as db:
-            items = db.query(AmbientAudioAsset).order_by(AmbientAudioAsset.created_at.desc()).all()
-            self.audio_table.setRowCount(len(items))
-            for r, a in enumerate(items):
-                self.audio_table.setItem(r, 0, QTableWidgetItem(a.title))
-                self.audio_table.setItem(r, 1, QTableWidgetItem(", ".join(a.category_tags or [])))
-                self.audio_table.setItem(r, 2, QTableWidgetItem(str(a.duration_sec)))
-                self.audio_table.setItem(r, 3, QTableWidgetItem(a.license_name))
 
     def _scan_audio(self) -> None:
         def scan():
@@ -995,32 +1043,33 @@ class NatureStudioWindow(QMainWindow):
         self._submit(scan, lambda count: self.status_bar.showMessage(f'Scanned ambient audio: {count} new file(s).'))
 
     def _toggle_win_startup(self, checked: bool) -> None:
-        if checked:
-            enable_startup(minimized=True)
-            self.status_bar.showMessage("Enabled Windows startup (HKCU\\...\\Run, minimized to tray).")
-        else:
-            disable_startup()
-            self.status_bar.showMessage("Disabled Windows startup.")
+        try:
+            if checked:
+                enable_startup(minimized=True)
+                self.status_bar.showMessage("Windows startup enabled for this user.")
+            else:
+                disable_startup()
+                self.status_bar.showMessage("Windows startup disabled.")
+        except OSError as exc:
+            QMessageBox.warning(self, "Windows Startup", str(exc))
         self._refresh_startup_info()
 
     def _refresh_startup_info(self) -> None:
         entries = list_matching_entries()
-        self.startup_entries_lbl.setText(f"HKCU Run entries matching app: {len(entries)} ({', '.join(entries.keys()) or 'none'})")
+        from app.platform.win_startup import APP_VALUE_NAME
+        command = entries.get(APP_VALUE_NAME)
+        state = 'Enabled and valid' if command and startup_command_valid(command) else ('Needs repair' if command else 'Disabled')
+        blocker = QSignalBlocker(self.chk_win_startup)
+        self.chk_win_startup.setChecked(bool(command))
+        del blocker
+        self.startup_entries_lbl.setText(f"{state} | Current-user Run entries: {len(entries)}")
 
-    def _load_settings_and_audit(self) -> None:
+    def _load_settings_status(self) -> None:
         self._refresh_startup_info()
         p = get_settings().provider_status()
         self.cfg_status_lbl.setText(
-            f"Database: {p['database']['backend']} (default local SQLite; Neon optional via DATABASE_URL)\n"
-            f"Storage: {p['storage']['backend']} (default local filesystem; S3/R2 optional)\n"
-            f"Video Provider: {p['video']['active_provider']} (Google Flow manual-assisted; paid APIs enabled: {p['video']['paid_video_apis_enabled']})\n"
-            f"Publishing: disabled (export-only, human approval required)"
+            f"Database: {p['database']['backend']} (default local SQLite)\n"
+            f"Storage: {p['storage']['backend']} (default local filesystem)\n"
+            f"Video Provider: {p['video']['active_provider']} | Paid video APIs: {p['video']['paid_video_apis_enabled']}\n"
+            "Publishing: disabled (export-only, human approval required)"
         )
-        with get_session_factory()() as db:
-            events = db.query(AuditEvent).order_by(AuditEvent.created_at.desc()).limit(100).all()
-            self.audit_table.setRowCount(len(events))
-            for r, e in enumerate(events):
-                self.audit_table.setItem(r, 0, QTableWidgetItem(e.created_at.isoformat()[:19]))
-                self.audit_table.setItem(r, 1, QTableWidgetItem(e.actor))
-                self.audit_table.setItem(r, 2, QTableWidgetItem(e.event_type))
-                self.audit_table.setItem(r, 3, QTableWidgetItem(e.message))

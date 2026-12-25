@@ -40,6 +40,7 @@ class WorkerSnapshot:
     pending_count: int = 0
     awaiting_approval_count: int = 0
     awaiting_dropin_count: int = 0
+    pending_source_count: int = 0
     schedule: dict[str, Any] = field(default_factory=dict)
 
 
@@ -76,6 +77,7 @@ class BackgroundWorkerService:
                 pending_count=self._snapshot.pending_count,
                 awaiting_approval_count=self._snapshot.awaiting_approval_count,
                 awaiting_dropin_count=self._snapshot.awaiting_dropin_count,
+                pending_source_count=self._snapshot.pending_source_count,
                 schedule=dict(self._snapshot.schedule),
             )
 
@@ -99,6 +101,7 @@ class BackgroundWorkerService:
                 pending_count=self._snapshot.pending_count,
                 awaiting_approval_count=self._snapshot.awaiting_approval_count,
                 awaiting_dropin_count=self._snapshot.awaiting_dropin_count,
+                pending_source_count=self._snapshot.pending_source_count,
                 schedule=dict(self._snapshot.schedule),
             )
         if self._on_snapshot:
@@ -238,19 +241,20 @@ class BackgroundWorkerService:
                         pending_count=pending_count,
                         awaiting_approval_count=awaiting_approval,
                         awaiting_dropin_count=awaiting_dropin,
+                        pending_source_count=pending_sources,
                         schedule=sched,
                         last_tick_at=datetime.now(timezone.utc).isoformat(),
                     )
 
                     # Notify once per state change when approval window is active or new approvals wait
                     action_total = awaiting_approval + awaiting_dropin + pending_sources
-                    alert_key = f"{sched['next_post_slot']}:{sched['approval_due_now']}:{awaiting_approval}:{awaiting_dropin}"
+                    alert_key = f"{sched['next_post_slot']}:{sched['approval_due_now']}:{awaiting_approval}:{awaiting_dropin}:{pending_sources}"
                     if (sched["approval_due_now"] or action_total > 0) and alert_key != self._last_alert_key:
-                        if awaiting_approval > 0 or awaiting_dropin > 0 or sched["approval_due_now"]:
+                        if action_total > 0 or sched["approval_due_now"]:
                             self._last_alert_key = alert_key
                             self._notify(
                                 "Nature Studio — Action Needed",
-                                f"Pending approvals: {awaiting_approval}, Flow drop-ins: {awaiting_dropin}. "
+                                f"Pending approvals: {awaiting_approval}, sources: {pending_sources}, Flow drop-ins: {awaiting_dropin}. "
                                 f"Slot: {sched['daily_post_time']} {sched['timezone']}.",
                             )
 

@@ -31,6 +31,10 @@ Start minimized directly to the system tray (also used by Windows startup):
 - **Restart Recovery:** On startup, the background worker automatically recovers any job left in `running` state after a crash, forced shutdown, or Windows restart back to `pending` and records an audit event.
 - **Windows Startup Registration:** Toggled under **Settings & Audit → Start Nature Studio automatically with Windows (minimized to system tray)** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\NatureStudio`, deduplicated, no admin required).
 - **Single-Instance Protection:** Launching `desktop_app.py` a second time raises the existing window instead of spawning a second worker.
+- **Tray unavailable:** A minimized launch opens the window. Closing it minimizes to the taskbar, and **Exit Studio** remains available in the header.
+- **Worker Menu:** The window provides the same menu as the tray, including pending approvals and clean exit.
+- **Startup repair:** Settings shows whether the current-user entry points to the project launcher. Use **Repair Startup Registration** after moving the project or replacing its environment.
+- **Responsiveness:** Database refreshes, preview decoding, startup initialization and media actions run off the GUI thread. Job actions wait for the selected job's details to load.
 
 ---
 

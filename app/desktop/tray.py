@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from PySide6.QtCore import Slot
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
@@ -63,13 +64,14 @@ class StudioTrayIcon(QSystemTrayIcon):
         ):
             self._on_open()
 
+    @Slot(object)
     def update_from_snapshot(self, snap: WorkerSnapshot) -> None:
         label = f"Worker: {snap.state}"
         if snap.active_job_title:
             label += f" ({snap.active_job_title[:24]})"
         self.action_status.setText(label)
         self.action_approvals.setText(
-            f"Pending Approvals ({snap.awaiting_approval_count + snap.awaiting_dropin_count})"
+            f"Pending Approvals ({snap.awaiting_approval_count + snap.pending_source_count})"
         )
         if snap.state == "running":
             self.action_toggle_pause.setText("Pause Worker")
@@ -79,8 +81,16 @@ class StudioTrayIcon(QSystemTrayIcon):
             self.action_toggle_pause.setText("Resume Worker")
             self.action_toggle_pause.setEnabled(True)
             self.action_stop_worker.setEnabled(True)
+        elif snap.state == 'stopping':
+            self.action_toggle_pause.setEnabled(False)
+            self.action_stop_worker.setEnabled(False)
         else:
             self.action_toggle_pause.setText("Start Worker")
             self.action_toggle_pause.setEnabled(True)
             self.action_stop_worker.setEnabled(False)
         self.setToolTip(f"Nature Studio — {label}")
+
+    @Slot(str, str)
+    def show_notification(self, title: str, message: str) -> None:
+        if self.isVisible():
+            self.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 6000)

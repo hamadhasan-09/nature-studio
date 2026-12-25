@@ -1,141 +1,136 @@
-"""Native Windows desktop launcher for AI Nature Content Production Studio.
-
-Usage:
-    python desktop_app.py              # Opens window + starts background worker + system tray
-    python desktop_app.py --minimized  # Starts minimized to system tray (used by Windows startup)
-"""
+"""Native Windows desktop launcher. Use --minimized for startup."""
 from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 
-from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 from app.config import get_settings
 from app.db.session import init_db
 from app.desktop.bridge import WorkerBridge
+from app.desktop.instance import DesktopInstance
 from app.desktop.main_window import NatureStudioWindow
 from app.desktop.theme import DARK_QSS, create_studio_icon
 from app.desktop.tray import StudioTrayIcon
 from app.worker.service import BackgroundWorkerService
 
-INSTANCE_SERVER_NAME = "NatureStudioDesktopInstance"
-
-
-def _notify_existing_instance() -> bool:
-    """Return True if another instance is already running (and ask it to raise its window)."""
-    sock = QLocalSocket()
-    sock.connectToServer(INSTANCE_SERVER_NAME)
-    if sock.waitForConnected(250):
-        sock.write(b"SHOW\n")
-        sock.flush()
-        sock.waitForBytesWritten(250)
-        sock.disconnectFromServer()
-        return True
-    return False
-
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Nature Studio Desktop Application")
-    parser.add_argument("--minimized", action="store_true", help="Start minimized to the system tray.")
+    parser = argparse.ArgumentParser(description='Nature Studio Desktop Application')
+    parser.add_argument('--minimized', action='store_true', help='Start in the system tray when available.')
     args = parser.parse_args(argv)
 
-    settings = get_settings()
-    settings.ensure_local_dirs()
-    init_db()
-
     app = QApplication(sys.argv[:1])
-    app.setApplicationName("Nature Studio")
+    app.setApplicationName('Nature Studio')
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(DARK_QSS)
-    icon = create_studio_icon()
-    app.setWindowIcon(icon)
-
-    if _notify_existing_instance():
-        return 0
-
-    QLocalServer.removeServer(INSTANCE_SERVER_NAME)
-    ipc_server = QLocalServer()
-    ipc_server.listen(INSTANCE_SERVER_NAME)
+    app.setWindowIcon(create_studio_icon())
+    instance = DesktopInstance()
+    try:
+        if not instance.acquire():
+            return 0
+    except Exception as exc:
+        instance.close()
+        QMessageBox.critical(None, 'Nature Studio could not start', str(exc))
+        return 1
 
     worker = BackgroundWorkerService(poll_interval_sec=1.5)
     bridge = WorkerBridge(worker)
+    quitting = False
 
     def explicit_quit() -> None:
+        nonlocal quitting
+        if quitting:
+            return
+        quitting = True
         window.prepare_for_quit()
         worker.request_stop()
+        window.status_bar.showMessage('Stopping background work safely...')
         def finish_shutdown() -> None:
             if worker.is_alive() or not window.tasks.is_idle():
                 QTimer.singleShot(100, finish_shutdown)
                 return
             worker.stop(timeout_sec=0)
             tray.hide()
-            ipc_server.close()
+            instance.close()
             app.quit()
         QTimer.singleShot(0, finish_shutdown)
 
-    window = NatureStudioWindow(worker, on_explicit_quit=explicit_quit)
+    window = NatureStudioWindow(worker, on_explicit_quit=explicit_quit, defer_refresh=True)
+    window.show_initializing()
 
     def show_window() -> None:
         window.showNormal()
         window.raise_()
         window.activateWindow()
+        window.refresh_all()
 
     def open_approvals() -> None:
         window.tabs.setCurrentIndex(0)
         show_window()
 
     def toggle_pause() -> None:
-        snap = worker.get_snapshot()
-        if snap.state == "running":
+        state = worker.get_snapshot().state
+        if state == 'running':
             worker.pause()
-        elif snap.state == "paused":
+        elif state == 'paused':
             worker.resume()
-        else:
+        elif state == 'stopped':
             worker.start()
 
     tray = StudioTrayIcon(
-        icon=icon,
-        on_open=show_window,
-        on_toggle_pause=toggle_pause,
-        on_stop_worker=worker.request_stop,
-        on_open_approvals=open_approvals,
-        on_quit=explicit_quit,
+        icon=create_studio_icon(), on_open=show_window, on_toggle_pause=toggle_pause,
+        on_stop_worker=worker.request_stop, on_open_approvals=open_approvals, on_quit=explicit_quit,
     )
-
+    window.set_worker_menu(tray.contextMenu())
     bridge.snapshot_updated.connect(window.apply_worker_snapshot)
     bridge.snapshot_updated.connect(tray.update_from_snapshot)
-    bridge.notification_requested.connect(
-        lambda title, msg: tray.showMessage(title, msg, QSystemTrayIcon.MessageIcon.Information, 6000)
-    )
+    bridge.notification_requested.connect(tray.show_notification)
+    instance.show_requested.connect(show_window)
+    app.aboutToQuit.connect(instance.close)
 
-    def on_new_ipc_connection() -> None:
-        conn = ipc_server.nextPendingConnection()
-        if conn:
-            conn.readyRead.connect(lambda: (show_window(), conn.disconnectFromServer()))
-
-    ipc_server.newConnection.connect(on_new_ipc_connection)
-
-    if QSystemTrayIcon.isSystemTrayAvailable():
+    tray_available = QSystemTrayIcon.isSystemTrayAvailable()
+    window.set_tray_available(tray_available)
+    if tray_available:
         tray.show()
+    tray.update_from_snapshot(worker.get_snapshot())
 
-    worker.start()
+    def check_tray() -> None:
+        nonlocal tray_available
+        available = QSystemTrayIcon.isSystemTrayAvailable()
+        if available != tray_available:
+            tray_available = available
+            window.set_tray_available(available)
+            if available:
+                tray.show()
+            else:
+                tray.hide()
 
-    if not args.minimized:
+    tray_timer = QTimer(app)
+    tray_timer.timeout.connect(check_tray)
+    tray_timer.start(5000)
+    def initialize() -> None:
+        get_settings().ensure_local_dirs()
+        init_db()
+
+    def ready(_result) -> None:
+        worker.start()
+        window.mark_desktop_ready()
+
+    def startup_failed(message: str) -> None:
+        QMessageBox.critical(window, 'Nature Studio could not start', message)
+        explicit_quit()
+
+    window.tasks.submit(initialize, ready, startup_failed)
+    if not args.minimized or not tray_available:
         window.show()
-    elif QSystemTrayIcon.isSystemTrayAvailable():
-        tray.showMessage(
-            "Nature Studio",
-            "Running in the system tray. Background worker active.",
-            QSystemTrayIcon.MessageIcon.Information,
-            3000,
-        )
-
+    elif tray.supportsMessages():
+        tray.showMessage('Nature Studio', 'Background worker is running in the system tray.',
+                         QSystemTrayIcon.MessageIcon.Information, 3000)
     return app.exec()
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     raise SystemExit(main())

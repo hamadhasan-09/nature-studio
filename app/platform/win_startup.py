@@ -26,6 +26,16 @@ def _is_windows() -> bool:
     return sys.platform == "win32"
 
 
+def _belongs_to_studio(name: str, value: str) -> bool:
+    script = str((PROJECT_ROOT / 'desktop_app.py').resolve()).casefold()
+    return name == APP_VALUE_NAME or script in value.casefold()
+
+
+def startup_command_valid(command: str) -> bool:
+    launcher = PROJECT_ROOT / '.venv' / 'Scripts' / 'pythonw.exe'
+    return launcher.is_file() and (PROJECT_ROOT / 'desktop_app.py').is_file() and command == build_startup_command(True)
+
+
 def list_matching_entries() -> dict[str, str]:
     """Return any NatureStudio-related values currently under HKCU\\...\\Run."""
     if not _is_windows():
@@ -42,7 +52,7 @@ def list_matching_entries() -> dict[str, str]:
                 except OSError:
                     break
                 idx += 1
-                if name == APP_VALUE_NAME or any(name.startswith(p) for p in LEGACY_VALUE_PREFIXES):
+                if _belongs_to_studio(name, str(value)):
                     matches[name] = str(value)
     except FileNotFoundError:
         return {}
@@ -57,30 +67,18 @@ def enable_startup(minimized: bool = True) -> str:
     """Register a single HKCU\\...\\Run entry and remove any duplicate legacy entries."""
     cmd = build_startup_command(minimized=minimized)
     if not _is_windows():
-        return cmd
+        raise OSError('Windows startup registration is unavailable on this platform.')
+    if not startup_command_valid(cmd) and minimized:
+        raise OSError('The project Python window launcher or desktop script is missing.')
     import winreg
 
     with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
-        # Remove duplicates / legacy names pointing to this app
-        to_delete: list[str] = []
-        idx = 0
-        while True:
-            try:
-                name, value, _kind = winreg.EnumValue(key, idx)
-            except OSError:
-                break
-            idx += 1
-            if name != APP_VALUE_NAME and (
-                name.startswith("NatureStudio")
-                or "desktop_app.py" in str(value) and "nature-studio" in str(value).lower()
-            ):
-                to_delete.append(name)
-        for dup_name in to_delete:
-            try:
-                winreg.DeleteValue(key, dup_name)
-            except OSError:
-                pass
         winreg.SetValueEx(key, APP_VALUE_NAME, 0, winreg.REG_SZ, cmd)
+        for name in list_matching_entries():
+            if name != APP_VALUE_NAME:
+                winreg.DeleteValue(key, name)
+    if list_matching_entries().get(APP_VALUE_NAME) != cmd:
+        raise OSError('Windows startup registration could not be verified.')
     return cmd
 
 
@@ -92,10 +90,7 @@ def disable_startup() -> None:
 
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
-            for name in list(list_matching_entries().keys()):
-                try:
-                    winreg.DeleteValue(key, name)
-                except OSError:
-                    pass
+            for name in list_matching_entries():
+                winreg.DeleteValue(key, name)
     except FileNotFoundError:
         pass
