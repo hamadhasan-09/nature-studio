@@ -45,6 +45,10 @@ from app.schemas.domain import ApprovalDecisionType, JobStatus, RecommendedActio
 from app.services.ambient_audio import match_ambient_audio
 from app.services.schedule_service import compute_schedule_status
 from app.storage.base import ObjectStorage
+from app.worker.cancellation import WorkInterrupted, cancellation_scope, check_cancelled
+from app.worker.ownership import (
+    FileLease, clear_control, job_paths, read_control, state_guard, write_control,
+)
 
 
 class MasterOrchestrator:
@@ -163,57 +167,100 @@ class MasterOrchestrator:
 
     def recover_interrupted_jobs(self, db: Session) -> list[str]:
         """Recover jobs left in 'running' status after a crash, forced shutdown, or Windows restart."""
-        stuck_jobs = db.query(ProductionJob).filter_by(status=JobStatus.RUNNING.value).all()
+        candidates = db.query(ProductionJob).filter(ProductionJob.status.notin_([
+            JobStatus.COMPLETED.value, JobStatus.CANCELLED.value,
+        ])).all()
         recovered_ids: list[str] = []
-        for job in stuck_jobs:
-            job.status = JobStatus.PENDING.value
-            job.last_error = "Recovered automatically after interrupted run / restart."
-            self._audit(
-                db,
-                "job_recovered_after_restart",
-                f"Recovered interrupted job '{job.title}' at stage '{job.current_stage}' back to pending.",
-                job_id=job.id,
-                payload={"stage": job.current_stage},
-            )
-            recovered_ids.append(job.id)
-        if recovered_ids:
-            db.commit()
+        for job in candidates:
+            run_path, guard_path, control_path = job_paths(db, job.id)
+            if job.status != JobStatus.RUNNING.value and not control_path.exists():
+                continue
+            with state_guard(guard_path):
+                lease = FileLease(run_path)
+                if not lease.acquire():
+                    continue  # Another process still owns this job.
+                try:
+                    db.refresh(job)
+                    action = read_control(control_path)
+                    if job.status != JobStatus.RUNNING.value and not action:
+                        continue
+                    if job.status == JobStatus.RUNNING.value:
+                        self._interrupt_runs(db, job.id, 'Recovered after restart')
+                        job.status = JobStatus.PENDING.value
+                        job.last_error = "Recovered automatically after interrupted run / restart."
+                        self._audit(db, 'job_recovered_after_restart',
+                                    f"Recovered interrupted job '{job.title}' at stage '{job.current_stage}'.",
+                                    job_id=job.id, payload={'stage': job.current_stage})
+                        recovered_ids.append(job.id)
+                    if action in ('pause', 'stop'):
+                        self._apply_control(db, job, action, 'Recovered control request')
+                    db.commit()
+                    clear_control(control_path)
+                finally:
+                    lease.release()
         return recovered_ids
 
-    def pause_job(self, db: Session, job_id: str, notes: str = "") -> ProductionJob:
-        job = db.get(ProductionJob, job_id)
-        if not job:
-            raise ValueError(f"Job not found: {job_id}")
+    def _interrupt_runs(self, db: Session, job_id: str, reason: str) -> None:
+        for run in db.query(StageRun).filter_by(job_id=job_id, status='running').all():
+            run.status = 'interrupted'
+            run.error_message = reason
+            run.finished_at = utcnow()
+
+    def _apply_control(self, db: Session, job: ProductionJob, action: str, notes: str) -> None:
         if job.status in (JobStatus.COMPLETED.value, JobStatus.CANCELLED.value):
-            raise ValueError(f"Cannot pause job in terminal status '{job.status}'.")
-        job.status = JobStatus.PAUSED.value
-        self._audit(db, "job_paused", f"Job paused at stage '{job.current_stage}'. {notes}".strip(), job_id=job.id, actor="human")
-        db.commit()
-        return job
+            return
+        if action == 'resume':
+            job.status = JobStatus.PENDING.value
+            job.last_error = None
+            event = 'job_resumed'
+        elif action == 'pause':
+            job.status = JobStatus.PAUSED.value
+            event = 'job_paused'
+        elif action == 'stop':
+            job.status = JobStatus.STOPPED.value
+            job.last_error = notes or 'Stopped by user.'
+            event = 'job_stopped'
+        else:
+            raise ValueError(f'Unknown control: {action}')
+        self._audit(db, event, f"Job {action} at stage '{job.current_stage}'. {notes}".strip(),
+                    job_id=job.id, actor='human')
+
+    def _request_control(self, db: Session, job_id: str, action: str, notes: str) -> ProductionJob:
+        run_path, guard_path, control_path = job_paths(db, job_id)
+        with state_guard(guard_path):
+            job = db.get(ProductionJob, job_id, populate_existing=True)
+            if not job:
+                raise ValueError(f'Job not found: {job_id}')
+            if job.status in (JobStatus.COMPLETED.value, JobStatus.CANCELLED.value):
+                raise ValueError(f"Cannot {action} job in status '{job.status}'.")
+            lease = FileLease(run_path)
+            if not lease.acquire():
+                # Only the owner writes workflow state while a stage is active.
+                if action == 'resume':
+                    clear_control(control_path)
+                else:
+                    write_control(control_path, action)
+                return job
+            try:
+                if action == 'resume' and job.status not in (
+                    JobStatus.PAUSED.value, JobStatus.STOPPED.value, JobStatus.FAILED.value,
+                ):
+                    raise ValueError(f"Cannot resume job in status '{job.status}'.")
+                self._apply_control(db, job, action, notes)
+                db.commit()
+                clear_control(control_path)
+                return job
+            finally:
+                lease.release()
+
+    def pause_job(self, db: Session, job_id: str, notes: str = "") -> ProductionJob:
+        return self._request_control(db, job_id, 'pause', notes)
 
     def resume_job(self, db: Session, job_id: str, notes: str = "") -> ProductionJob:
-        job = db.get(ProductionJob, job_id)
-        if not job:
-            raise ValueError(f"Job not found: {job_id}")
-        if job.status not in (JobStatus.PAUSED.value, JobStatus.STOPPED.value, JobStatus.FAILED.value):
-            raise ValueError(f"Cannot resume job in status '{job.status}'.")
-        job.status = JobStatus.PENDING.value
-        job.last_error = None
-        self._audit(db, "job_resumed", f"Job resumed at stage '{job.current_stage}'. {notes}".strip(), job_id=job.id, actor="human")
-        db.commit()
-        return job
+        return self._request_control(db, job_id, 'resume', notes)
 
     def stop_job(self, db: Session, job_id: str, notes: str = "") -> ProductionJob:
-        job = db.get(ProductionJob, job_id)
-        if not job:
-            raise ValueError(f"Job not found: {job_id}")
-        if job.status in (JobStatus.COMPLETED.value, JobStatus.CANCELLED.value):
-            raise ValueError(f"Cannot stop job in terminal status '{job.status}'.")
-        job.status = JobStatus.STOPPED.value
-        job.last_error = notes or "Stopped by user."
-        self._audit(db, "job_stopped", f"Job stopped at stage '{job.current_stage}'. {notes}".strip(), job_id=job.id, actor="human")
-        db.commit()
-        return job
+        return self._request_control(db, job_id, 'stop', notes)
 
     def advance_until_gate(
         self,
@@ -223,8 +270,54 @@ class MasterOrchestrator:
         should_pause: Callable[[], bool] | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> ProductionJob:
+        """Own a job across stage execution and apply controls at a safe checkpoint."""
+        run_path, guard_path, control_path = job_paths(db, job_id)
+        lease = FileLease(run_path)
+        with state_guard(guard_path):
+            if not lease.acquire():
+                job = db.get(ProductionJob, job_id, populate_existing=True)
+                if not job:
+                    raise ValueError(f'Job not found: {job_id}')
+                return job
+        interrupted = None
+        def reason() -> str | None:
+            with state_guard(guard_path):
+                control = read_control(control_path)
+            return (control or ('worker_stop' if should_stop and should_stop() else None)
+                    or ('worker_pause' if should_pause and should_pause() else None))
+        try:
+            with cancellation_scope(reason):
+                try:
+                    self._advance_owned(db, job_id, max_steps)
+                except WorkInterrupted as exc:
+                    interrupted = exc.reason
+                    db.rollback()
+                except BaseException:
+                    db.rollback()
+                    raise
+        finally:
+            with state_guard(guard_path):
+                try:
+                    job = db.get(ProductionJob, job_id, populate_existing=True)
+                    action = read_control(control_path)
+                    if job and interrupted:
+                        self._interrupt_runs(db, job_id, interrupted)
+                        if job.status == JobStatus.RUNNING.value:
+                            job.status = JobStatus.PENDING.value
+                        self._audit(db, 'stage_interrupted', f'Work interrupted: {interrupted}', job_id=job_id)
+                    if job and action in ('pause', 'stop'):
+                        self._apply_control(db, job, action, 'Requested during processing')
+                    db.commit()
+                    if action:
+                        clear_control(control_path)
+                finally:
+                    lease.release()
+        return db.get(ProductionJob, job_id, populate_existing=True)  # type: ignore[return-value]
+
+    def _advance_owned(self, db: Session, job_id: str, max_steps: int) -> ProductionJob:
         """Advance a job through automated stages until a human gate, drop-in pause, completion, failure, or worker pause/stop."""
         for _ in range(max_steps):
+            check_cancelled()
             job = db.get(ProductionJob, job_id)
             if not job:
                 raise ValueError(f"Job not found: {job_id}")
@@ -237,18 +330,6 @@ class MasterOrchestrator:
                 JobStatus.FAILED.value,
                 JobStatus.CANCELLED.value,
             ):
-                return job
-
-            if should_stop and should_stop():
-                job.status = JobStatus.PENDING.value
-                self._audit(db, "worker_stop_checkpoint", f"Worker stopped cleanly before stage '{job.current_stage}'.", job_id=job.id)
-                db.commit()
-                return job
-
-            if should_pause and should_pause():
-                job.status = JobStatus.PENDING.value
-                self._audit(db, "worker_pause_checkpoint", f"Worker paused cleanly before stage '{job.current_stage}'.", job_id=job.id)
-                db.commit()
                 return job
 
             stage = job.current_stage
@@ -323,6 +404,8 @@ class MasterOrchestrator:
                 )
             job.last_error = None
             db.commit()
+        except WorkInterrupted:
+            raise
         except Exception as exc:
             self._finish_stage_run(db, run, t0, "failed", error_message=str(exc))
             job.status = JobStatus.FAILED.value
@@ -337,11 +420,12 @@ class MasterOrchestrator:
         decision: ApprovalDecisionType,
         notes: str = "",
         reviewer: str = "human",
+        auto_advance: bool = True,
     ) -> ProductionJob:
         job = db.get(ProductionJob, job_id)
         if not job:
             raise ValueError(f"Job not found: {job_id}")
-        if job.current_stage != WorkflowStage.SOURCE_APPROVAL.value:
+        if job.current_stage != WorkflowStage.SOURCE_APPROVAL.value or job.status != JobStatus.AWAITING_APPROVAL.value:
             raise ValueError(f"Job is at stage '{job.current_stage}', not '{WorkflowStage.SOURCE_APPROVAL.value}'.")
         asset = db.get(SourceAsset, job.source_asset_id) if job.source_asset_id else None
         if not asset:
@@ -367,7 +451,7 @@ class MasterOrchestrator:
             job.current_stage = WorkflowStage.MOTION_PLANNING.value
             job.status = JobStatus.PENDING.value
             db.commit()
-            return self.advance_until_gate(db, job.id)
+            return self.advance_until_gate(db, job.id) if auto_advance else job
 
         asset.approval_status = "rejected"
         asset.approval_notes = notes
@@ -420,6 +504,8 @@ class MasterOrchestrator:
             job.status = JobStatus.PENDING.value
             job.last_error = None
             db.commit()
+        except WorkInterrupted:
+            raise
         except Exception as exc:
             self._finish_stage_run(db, run, t0, "failed", error_message=str(exc))
             job.status = JobStatus.FAILED.value
@@ -483,6 +569,8 @@ class MasterOrchestrator:
             job.last_error = None
             self._finish_stage_run(db, run, t0, "succeeded", out.model_dump())
             db.commit()
+        except WorkInterrupted:
+            raise
         except Exception as exc:
             self._finish_stage_run(db, run, t0, "failed", error_message=str(exc))
             job.status = JobStatus.FAILED.value
@@ -553,6 +641,8 @@ class MasterOrchestrator:
                 job_id=job.id, payload={"qa_passed": report.passed, "qa_score": report.overall_score},
             )
             db.commit()
+        except WorkInterrupted:
+            raise
         except Exception as exc:
             self._finish_stage_run(db, run, t0, "failed", error_message=str(exc))
             job.status = JobStatus.FAILED.value
@@ -566,11 +656,12 @@ class MasterOrchestrator:
         decision: ApprovalDecisionType,
         notes: str = "",
         reviewer: str = "human",
+        auto_advance: bool = True,
     ) -> ProductionJob:
         job = db.get(ProductionJob, job_id)
         if not job:
             raise ValueError(f"Job not found: {job_id}")
-        if job.current_stage != WorkflowStage.HUMAN_APPROVAL.value:
+        if job.current_stage != WorkflowStage.HUMAN_APPROVAL.value or job.status != JobStatus.AWAITING_APPROVAL.value:
             raise ValueError(f"Job is at stage '{job.current_stage}', not '{WorkflowStage.HUMAN_APPROVAL.value}'.")
 
         db.add(ApprovalDecision(
@@ -590,14 +681,14 @@ class MasterOrchestrator:
             job.current_stage = WorkflowStage.EXPORT.value
             job.status = JobStatus.PENDING.value
             db.commit()
-            return self.advance_until_gate(db, job.id)
+            return self.advance_until_gate(db, job.id) if auto_advance else job
 
         if decision == ApprovalDecisionType.REQUEST_RETRY:
             job.current_stage = WorkflowStage.VIDEO_GENERATION.value
             job.status = JobStatus.PENDING.value
             job.last_error = None
             db.commit()
-            return self.advance_until_gate(db, job.id)
+            return self.advance_until_gate(db, job.id) if auto_advance else job
 
         job.status = JobStatus.CANCELLED.value
         job.last_error = f"Rejected at final approval: {notes}" if notes else "Rejected by human."
@@ -661,6 +752,8 @@ class MasterOrchestrator:
                 job_id=job.id, payload={"export_bundle_id": bundle.id},
             )
             db.commit()
+        except WorkInterrupted:
+            raise
         except Exception as exc:
             self._finish_stage_run(db, run, t0, "failed", error_message=str(exc))
             job.status = JobStatus.FAILED.value
@@ -674,23 +767,30 @@ class MasterOrchestrator:
         from_stage: str | None = None,
         video_provider: str | None = None,
         notes: str = "",
+        auto_advance: bool = True,
     ) -> ProductionJob:
-        job = db.get(ProductionJob, job_id)
-        if not job:
-            raise ValueError(f"Job not found: {job_id}")
-        if video_provider:
-            job.video_provider = video_provider
-        if from_stage:
-            valid = {s.value for s in WorkflowStage}
-            if from_stage not in valid:
-                raise ValueError(f"Invalid stage: {from_stage}")
-            job.current_stage = from_stage
-        job.status = JobStatus.PENDING.value
-        job.last_error = None
-        self._audit(
-            db, "job_retry_requested",
-            f"Manual retry from stage '{job.current_stage}'. {notes}".strip(),
-            job_id=job.id, actor="human",
-        )
-        db.commit()
-        return self.advance_until_gate(db, job.id)
+        run_path, guard_path, control_path = job_paths(db, job_id)
+        with state_guard(guard_path):
+            lease = FileLease(run_path)
+            if not lease.acquire():
+                raise ValueError('Cannot retry a job while it is being processed.')
+            try:
+                job = db.get(ProductionJob, job_id, populate_existing=True)
+                if not job:
+                    raise ValueError(f"Job not found: {job_id}")
+                if from_stage and from_stage not in {s.value for s in WorkflowStage}:
+                    raise ValueError(f"Invalid stage: {from_stage}")
+                if video_provider:
+                    job.video_provider = video_provider
+                if from_stage:
+                    job.current_stage = from_stage
+                job.status = JobStatus.PENDING.value
+                job.last_error = None
+                self._audit(db, 'job_retry_requested',
+                            f"Manual retry from stage '{job.current_stage}'. {notes}".strip(),
+                            job_id=job.id, actor='human')
+                clear_control(control_path)
+                db.commit()
+            finally:
+                lease.release()
+        return self.advance_until_gate(db, job.id) if auto_advance else job

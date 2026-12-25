@@ -23,6 +23,7 @@ from app.orchestrator.engine import MasterOrchestrator
 from app.schemas.domain import JobStatus, WorkflowStage
 from app.services.schedule_service import compute_schedule_status
 from app.storage import get_storage
+from app.worker.ownership import FileLease, lock_directory
 
 
 @dataclass
@@ -53,7 +54,7 @@ class BackgroundWorkerService:
         self._on_snapshot = on_snapshot
         self._on_notification = on_notification
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._run_event = threading.Event()  # set = active, clear = paused
         self._thread: threading.Thread | None = None
@@ -78,6 +79,11 @@ class BackgroundWorkerService:
 
     def _emit_snapshot(self, **updates: Any) -> None:
         with self._lock:
+            if updates.get('state') == 'running':
+                if self._stop_event.is_set():
+                    updates['state'] = 'stopping'
+                elif not self._run_event.is_set():
+                    updates['state'] = 'paused'
             for k, v in updates.items():
                 setattr(self._snapshot, k, v)
             snap = WorkerSnapshot(
@@ -107,45 +113,80 @@ class BackgroundWorkerService:
                 pass
 
     def is_alive(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
 
     def is_paused(self) -> bool:
         return not self._run_event.is_set() and not self._stop_event.is_set()
 
     def start(self) -> None:
-        if self.is_alive():
-            self.resume()
-            return
-        init_db()
-        self._stop_event.clear()
-        self._run_event.set()
-        self._emit_snapshot(state="running", last_error=None)
-        self._thread = threading.Thread(target=self._loop, name="NatureStudioWorker", daemon=False)
-        self._thread.start()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                if not self._stop_event.is_set():
+                    self.resume()
+                return
+            self._stop_event.clear()
+            self._run_event.set()
+            self._thread = threading.Thread(target=self._run, name="NatureStudioWorker", daemon=False)
+            self._emit_snapshot(state="running", last_error=None)
+            self._thread.start()
 
     def pause(self) -> None:
-        if not self.is_alive():
-            return
-        self._run_event.clear()
-        self._emit_snapshot(state="paused")
+        with self._lock:
+            if not self.is_alive() or self._stop_event.is_set():
+                return
+            self._run_event.clear()
+            self._emit_snapshot(state="paused")
 
     def resume(self) -> None:
-        if not self.is_alive():
-            self.start()
-            return
-        self._run_event.set()
-        self._emit_snapshot(state="running")
+        with self._lock:
+            if not self.is_alive():
+                self.start()
+                return
+            if self._stop_event.is_set():
+                return
+            self._run_event.set()
+            self._emit_snapshot(state="running")
 
-    def stop(self, timeout_sec: float = 10.0) -> None:
-        """Request clean termination and wait for the worker thread to exit."""
-        self._stop_event.set()
-        self._run_event.set()  # wake up if paused
-        if self.is_alive():
-            self._emit_snapshot(state="stopping")
-            assert self._thread is not None
-            self._thread.join(timeout=timeout_sec)
-        self._thread = None
-        self._emit_snapshot(state="stopped", active_job_id=None, active_job_title=None)
+    def request_stop(self) -> None:
+        """Signal shutdown without blocking the caller."""
+        with self._lock:
+            self._stop_event.set()
+            self._run_event.set()
+            if self.is_alive():
+                self._emit_snapshot(state="stopping")
+
+    def stop(self, timeout_sec: float = 10.0) -> bool:
+        """Return False on timeout and retain ownership of the live thread."""
+        with self._lock:
+            self.request_stop()
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout_sec)
+        with self._lock:
+            if thread is not None and thread.is_alive():
+                return False
+            if self._thread is thread:
+                self._thread = None
+                self._emit_snapshot(state="stopped", active_job_id=None, active_job_title=None)
+            return True
+
+    def _run(self) -> None:
+        lease = None
+        try:
+            init_db()
+            with get_session_factory()() as db:
+                lease = FileLease(lock_directory(db) / 'worker.lock')
+                if not lease.acquire():
+                    self._emit_snapshot(last_error='Another background worker owns this database.')
+                    return
+            self._loop()
+        except Exception as exc:
+            self._emit_snapshot(last_error=f'Worker error: {exc}')
+        finally:
+            if lease is not None:
+                lease.release()
+            self._emit_snapshot(state='stopped', active_job_id=None, active_job_title=None)
 
     def _loop(self) -> None:
         settings = get_settings()
@@ -248,4 +289,4 @@ class BackgroundWorkerService:
             # Interruptible sleep so Stop / Pause responds promptly
             self._stop_event.wait(timeout=self.poll_interval_sec)
 
-        self._emit_snapshot(state="stopped", active_job_id=None, active_job_title=None)
+        # The wrapper releases the process lease and publishes the final state.

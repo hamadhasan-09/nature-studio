@@ -52,6 +52,8 @@ from app.db.models import (
 )
 from app.db.session import get_session_factory
 from app.desktop.theme import create_studio_icon
+from app.desktop.bridge import DesktopTaskRunner
+from app.media.atomic_files import atomic_output
 from app.orchestrator.engine import MasterOrchestrator
 from app.platform.win_startup import (
     build_startup_command,
@@ -143,6 +145,7 @@ class NatureStudioWindow(QMainWindow):
     def __init__(self, worker: BackgroundWorkerService, on_explicit_quit) -> None:
         super().__init__()
         self.worker = worker
+        self.tasks = DesktopTaskRunner(self)
         self._on_explicit_quit = on_explicit_quit
         self._allow_quit = False
         self._selected_job_id: str | None = None
@@ -163,6 +166,19 @@ class NatureStudioWindow(QMainWindow):
 
     def _orch(self) -> MasterOrchestrator:
         return MasterOrchestrator(get_settings(), get_studio_config(), get_storage())
+
+    def _submit(self, operation, on_success=None, *, control: bool = False) -> None:
+        self.status_bar.showMessage('Working in the background…')
+        def completed(result):
+            self.status_bar.showMessage('Action completed.')
+            if on_success:
+                on_success(result)
+            self.refresh_all()
+        def failed(message):
+            self.status_bar.showMessage('Action failed.')
+            QMessageBox.warning(self, 'Action failed', message)
+            self.refresh_all()
+        self.tasks.submit(operation, completed, failed, control=control)
 
     def _resolve_storage_preview(self, key: str | None) -> Path | None:
         if not key:
@@ -555,6 +571,7 @@ class NatureStudioWindow(QMainWindow):
     def prepare_for_quit(self) -> None:
         self._allow_quit = True
         self._refresh_timer.stop()
+        self.tasks.begin_shutdown()
 
     # ---------------- Worker snapshot updates ----------------
     def apply_worker_snapshot(self, snap: WorkerSnapshot) -> None:
@@ -590,8 +607,8 @@ class NatureStudioWindow(QMainWindow):
             self.worker.start()
 
     def _stop_worker(self) -> None:
-        self.worker.stop()
-        self.status_bar.showMessage("Background worker stopped cleanly.")
+        self.worker.request_stop()
+        self.status_bar.showMessage('Background worker is stopping.')
 
     # ---------------- Data refresh ----------------
     def refresh_light(self) -> None:
@@ -679,31 +696,29 @@ class NatureStudioWindow(QMainWindow):
     def _decide_selected_source(self, decision: ApprovalDecisionType) -> None:
         if not self._selected_source_id:
             return
-        with get_session_factory()() as db:
-            a = db.get(SourceAsset, self._selected_source_id)
-            if not a:
-                return
-            a.approval_status = "approved" if decision == ApprovalDecisionType.APPROVED else "rejected"
-            a.approved_at = utcnow() if a.approval_status == "approved" else None
-            db.add(AuditEvent(actor="human", event_type="source_asset_reviewed", message=f"'{a.title}' -> {a.approval_status}"))
-            db.commit()
-        self.refresh_all()
+        asset_id = self._selected_source_id
+        def review():
+            with get_session_factory()() as db:
+                a = db.get(SourceAsset, asset_id)
+                if not a:
+                    raise ValueError('Source not found.')
+                a.approval_status = 'approved' if decision == ApprovalDecisionType.APPROVED else 'rejected'
+                a.approved_at = utcnow() if a.approval_status == 'approved' else None
+                db.add(AuditEvent(actor='human', event_type='source_asset_reviewed', message=f"'{a.title}' -> {a.approval_status}"))
+                db.commit()
+        self._submit(review)
 
     def _run_research_scan(self) -> None:
         cat = self.research_cat.currentData()
-        with get_session_factory()() as db:
-            out = self._orch().research_agent.run(
-                db,
-                category=cat,
-                include_local=self.chk_local.isChecked(),
-                include_pexels=self.chk_pexels.isChecked(),
-                include_unsplash=self.chk_unsplash.isChecked(),
-            )
-        QMessageBox.information(
-            self, "Research Complete",
-            f"Found: {out.candidates_found}\nIngested: {out.candidates_ingested}\nDuplicates skipped: {out.duplicates_skipped}",
-        )
-        self.refresh_all()
+        options = dict(include_local=self.chk_local.isChecked(), include_pexels=self.chk_pexels.isChecked(),
+                       include_unsplash=self.chk_unsplash.isChecked())
+        def scan():
+            with get_session_factory()() as db:
+                return self._orch().research_agent.run(db, category=cat, **options)
+        def show_result(out):
+            QMessageBox.information(self, 'Research Complete',
+                f'Found: {out.candidates_found}\nIngested: {out.candidates_ingested}\nDuplicates skipped: {out.duplicates_skipped}')
+        self._submit(scan, show_result)
 
     def _import_source_photo(self) -> None:
         path_str, _ = QFileDialog.getOpenFileName(
@@ -728,30 +743,32 @@ class NatureStudioWindow(QMainWindow):
             authenticity_verified=attested,
             authenticity_notes="Imported via desktop app.",
         )
-        with get_session_factory()() as db:
-            asset, err = self._orch().research_agent.ingest_single_file(db, src, cand)
-            if err:
-                QMessageBox.warning(self, "Import Rejected", f"Could not import photo: {err}")
-                return
-            db.commit()
-        self.add_title.clear()
-        self.status_bar.showMessage(f"Imported photo '{title}' and cropped to 9:16.")
-        self.refresh_all()
+        def ingest():
+            with get_session_factory()() as db:
+                _asset, err = self._orch().research_agent.ingest_single_file(db, src, cand)
+                if err:
+                    raise ValueError(f'Could not import photo: {err}')
+                db.commit()
+        def imported(_):
+            self.add_title.clear()
+            self.status_bar.showMessage(f"Imported photo '{title}' and cropped to 9:16.")
+        self._submit(ingest, imported)
 
     def _open_new_job_dialog(self) -> None:
         dlg = NewJobDialog(self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         vals = dlg.values()
-        with get_session_factory()() as db:
-            # Queue as pending so the independent BackgroundWorkerService picks it up
-            job = self._orch().create_job(db, auto_advance=False, **vals)
-            self._selected_job_id = job.id
-        if self.worker.get_snapshot().state == "stopped":
-            self.worker.start()
-        self.tabs.setCurrentIndex(2)
-        self.status_bar.showMessage(f"Queued job '{vals['title']}' for background worker.")
-        self.refresh_all()
+        def create():
+            with get_session_factory()() as db:
+                return self._orch().create_job(db, auto_advance=False, **vals).id
+        def queued(job_id):
+            self._selected_job_id = job_id
+            if self.worker.get_snapshot().state == 'stopped':
+                self.worker.start()
+            self.tabs.setCurrentIndex(2)
+            self.status_bar.showMessage(f"Queued job '{vals['title']}' for background worker.")
+        self._submit(create, queued)
 
     def _load_jobs(self) -> None:
         with get_session_factory()() as db:
@@ -868,59 +885,51 @@ class NatureStudioWindow(QMainWindow):
         if not path_str:
             return
         src = Path(path_str)
-        dropin_dir = get_settings().resolve_path(get_settings().manual_clips_dir)
-        dropin_dir.mkdir(parents=True, exist_ok=True)
-        dest = dropin_dir / f"{self._selected_job_id}{src.suffix.lower()}"
-        shutil.copy2(src, dest)
-        with get_session_factory()() as db:
-            j = db.get(ProductionJob, self._selected_job_id)
-            if j:
-                j.current_stage = WorkflowStage.VIDEO_GENERATION.value
-                j.status = JobStatus.PENDING.value
-                j.last_error = None
-                db.add(AuditEvent(job_id=j.id, actor="human", event_type="flow_clip_imported", message=f"Imported {dest.name}"))
+        job_id = self._selected_job_id
+        def import_clip():
+            dropin_dir = get_settings().resolve_path(get_settings().manual_clips_dir)
+            dest = dropin_dir / f'{job_id}{src.suffix.lower()}'
+            with atomic_output(dest) as temporary:
+                shutil.copy2(src, temporary)
+            with get_session_factory()() as db:
+                self._orch().retry_job(db, job_id, from_stage=WorkflowStage.VIDEO_GENERATION.value,
+                                       notes=f'Imported {dest.name}', auto_advance=False)
+                db.add(AuditEvent(job_id=job_id, actor='human', event_type='flow_clip_imported', message=f'Imported {dest.name}'))
                 db.commit()
-        if self.worker.get_snapshot().state == "stopped":
-            self.worker.start()
-        self.status_bar.showMessage(f"Imported clip {dest.name}; background worker will normalize and inspect it.")
-        self.refresh_all()
+            return dest.name
+        def imported(name):
+            if self.worker.get_snapshot().state == 'stopped':
+                self.worker.start()
+            self.status_bar.showMessage(f'Imported {name}; background worker will normalize and inspect it.')
+        self._submit(import_clip, imported)
 
     def _job_gate(self, gate: str, decision: ApprovalDecisionType) -> None:
         if not self._selected_job_id:
             return
-        try:
+        job_id = self._selected_job_id
+        def approve():
             with get_session_factory()() as db:
                 if gate == "source":
-                    self._orch().record_source_approval(db, self._selected_job_id, decision, notes="Approved in desktop GUI")
+                    self._orch().record_source_approval(db, job_id, decision, notes='Approved in desktop GUI', auto_advance=False)
                 else:
-                    self._orch().record_human_approval(db, self._selected_job_id, decision, notes="Approved in desktop GUI")
-        except Exception as exc:
-            QMessageBox.warning(self, "Gate Error", str(exc))
-            return
-        self.refresh_all()
+                    self._orch().record_human_approval(db, job_id, decision, notes='Approved in desktop GUI', auto_advance=False)
+        self._submit(approve)
 
     def _job_control(self, action: str) -> None:
         if not self._selected_job_id:
             return
-        try:
+        job_id = self._selected_job_id
+        def control_job():
             with get_session_factory()() as db:
                 if action == "pause":
-                    self._orch().pause_job(db, self._selected_job_id)
+                    self._orch().pause_job(db, job_id)
                 elif action == "resume":
-                    self._orch().resume_job(db, self._selected_job_id)
+                    self._orch().resume_job(db, job_id)
                 elif action == "stop":
-                    self._orch().stop_job(db, self._selected_job_id)
+                    self._orch().stop_job(db, job_id)
                 elif action == "retry":
-                    j = db.get(ProductionJob, self._selected_job_id)
-                    if j:
-                        j.status = JobStatus.PENDING.value
-                        j.last_error = None
-                        db.add(AuditEvent(job_id=j.id, actor="human", event_type="job_retry_queued", message=f"Queued retry from {j.current_stage}"))
-                        db.commit()
-        except Exception as exc:
-            QMessageBox.warning(self, "Job Control", str(exc))
-            return
-        self.refresh_all()
+                    self._orch().retry_job(db, job_id, auto_advance=False)
+        self._submit(control_job, control=True)
 
     def _open_job_video(self) -> None:
         if not self._selected_job_id:
@@ -961,10 +970,10 @@ class NatureStudioWindow(QMainWindow):
                 self.audio_table.setItem(r, 3, QTableWidgetItem(a.license_name))
 
     def _scan_audio(self) -> None:
-        with get_session_factory()() as db:
-            added = scan_ambient_audio_folder(db, get_storage())
-        self.status_bar.showMessage(f"Scanned ambient audio: {len(added)} new file(s).")
-        self._load_audio()
+        def scan():
+            with get_session_factory()() as db:
+                return len(scan_ambient_audio_folder(db, get_storage()))
+        self._submit(scan, lambda count: self.status_bar.showMessage(f'Scanned ambient audio: {count} new file(s).'))
 
     def _toggle_win_startup(self, checked: bool) -> None:
         if checked:

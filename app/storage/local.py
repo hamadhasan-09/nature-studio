@@ -5,6 +5,7 @@ import shutil
 from pathlib import Path
 
 from app.storage.base import ObjectStorage
+from app.media.atomic_files import atomic_output
 
 
 class LocalObjectStorage(ObjectStorage):
@@ -29,13 +30,15 @@ class LocalObjectStorage(ObjectStorage):
         target = self._safe_path(key)
         target.parent.mkdir(parents=True, exist_ok=True)
         if local_path.resolve() != target:
-            shutil.copy2(local_path, target)
+            with atomic_output(target) as temporary:
+                shutil.copy2(local_path, temporary)
         return key.lstrip("/").replace("\\", "/")
 
     def put_bytes(self, data: bytes, key: str, content_type: str = "application/octet-stream") -> str:
         target = self._safe_path(key)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        with atomic_output(target) as temporary:
+            temporary.write_bytes(data)
         return key.lstrip("/").replace("\\", "/")
 
     def get_to_path(self, key: str, dest_path: Path) -> Path:

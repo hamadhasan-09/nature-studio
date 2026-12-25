@@ -49,3 +49,26 @@ Start minimized directly to the system tray (also used by Windows startup):
 ```powershell
 .\.venv\Scripts\pytest.exe -v
 ```
+
+## Reproducible Windows environment
+
+For the verified Windows Python 3.12 environment, install the exact package versions
+into a fresh virtual environment with the lock file.
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-windows-py312.lock
+.\.venv\Scripts\python.exe -m pip check
+```
+
+FFmpeg and FFprobe must also be on `PATH`. The lock file records package versions
+for Windows and Python 3.12. It does not pin the external FFmpeg executable.
+
+## Worker controls
+
+The background worker owns each active job using local operating-system locks.
+Pause and stop requests are applied at a workflow checkpoint. FFmpeg subprocesses
+are interrupted and reaped when cancellation is requested. Resuming restarts the
+interrupted stage. Completed local video files are published by atomic rename.
+The locks coordinate processes on the same machine that share the same local
+database directory. They do not provide distributed locking for remote databases.

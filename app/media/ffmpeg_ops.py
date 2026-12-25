@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import json
 import shutil
-import subprocess
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 from app.config import VideoSpec
+from app.media.atomic_files import atomic_output
+from app.worker.cancellation import run_media_process
 
 
 def _require_bin(name: str) -> str:
@@ -38,7 +39,7 @@ def probe_video(path: Path) -> dict[str, Any]:
         "-show_streams",
         str(path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = run_media_process(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe failed for {path}: {proc.stderr.strip()}")
     data = json.loads(proc.stdout or "{}")
@@ -142,9 +143,12 @@ def normalize_video_to_spec(
         str(output_path),
     ]
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg normalization failed: {proc.stderr[-1500:]}")
+    with atomic_output(output_path) as temporary:
+        cmd[-1] = str(temporary)
+        proc = run_media_process(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"ffmpeg normalization failed: {proc.stderr[-1500:]}")
+        probe_video(temporary)
     return probe_video(output_path)
 
 
@@ -161,9 +165,11 @@ def extract_thumbnail(video_path: Path, dest_path: Path, at_sec: float = 1.0) ->
         "-q:v", "2",
         str(dest_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0 or not dest_path.exists():
-        raise RuntimeError(f"Failed to extract thumbnail: {proc.stderr[-600:]}")
+    with atomic_output(dest_path) as temporary:
+        cmd[-1] = str(temporary)
+        proc = run_media_process(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0 or not temporary.exists():
+            raise RuntimeError(f"Failed to extract thumbnail: {proc.stderr[-600:]}")
     return dest_path
 
 
@@ -185,7 +191,7 @@ def extract_sample_frames(video_path: Path, dest_dir: Path, count: int = 5) -> l
             "-q:v", "3",
             str(out),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = run_media_process(cmd, capture_output=True, text=True, check=False)
         if proc.returncode == 0 and out.exists():
             frames.append(out)
     return frames
@@ -223,7 +229,9 @@ def build_static_test_fixture_video(
         "-movflags", "+faststart",
         str(output_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"Failed to build dry-run test fixture video: {proc.stderr[-800:]}")
+    with atomic_output(output_path) as temporary:
+        cmd[-1] = str(temporary)
+        proc = run_media_process(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to build dry-run test fixture video: {proc.stderr[-800:]}")
     return output_path

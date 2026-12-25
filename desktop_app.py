@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from app.config import get_settings
@@ -65,10 +66,16 @@ def main(argv: list[str] | None = None) -> int:
 
     def explicit_quit() -> None:
         window.prepare_for_quit()
-        tray.hide()
-        worker.stop(timeout_sec=10.0)
-        ipc_server.close()
-        app.quit()
+        worker.request_stop()
+        def finish_shutdown() -> None:
+            if worker.is_alive() or not window.tasks.is_idle():
+                QTimer.singleShot(100, finish_shutdown)
+                return
+            worker.stop(timeout_sec=0)
+            tray.hide()
+            ipc_server.close()
+            app.quit()
+        QTimer.singleShot(0, finish_shutdown)
 
     window = NatureStudioWindow(worker, on_explicit_quit=explicit_quit)
 
@@ -94,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
         icon=icon,
         on_open=show_window,
         on_toggle_pause=toggle_pause,
-        on_stop_worker=lambda: worker.stop(timeout_sec=10.0),
+        on_stop_worker=worker.request_stop,
         on_open_approvals=open_approvals,
         on_quit=explicit_quit,
     )
