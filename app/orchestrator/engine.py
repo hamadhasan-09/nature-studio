@@ -36,7 +36,11 @@ from app.db.models import (
     AuditEvent,
     ExportBundle,
     MotionPlanRecord,
+    PhotoRecommendation,
+    ProjectPhotoSelection,
+    ProductionProject,
     ProductionJob,
+    ProjectSlot,
     QualityInspection,
     SourceAsset,
     StageRun,
@@ -150,15 +154,23 @@ class MasterOrchestrator:
         target_duration_sec: float = 12.0,
         dry_run: bool = False,
         auto_advance: bool = True,
+        project_id: str | None = None,
     ) -> ProductionJob:
         if not self.studio_cfg.get_category(category):
             raise ValueError(f"Unknown category '{category}'")
+        if project_id:
+            project = db.get(ProductionProject, project_id)
+            if not project or project.status != "active":
+                raise ValueError("The selected project is missing or is no longer active.")
+            if project.category != category:
+                raise ValueError("The job category must match its project category.")
 
         sched = compute_schedule_status()
         tz = ZoneInfo(sched["timezone"])
         scheduled_post = datetime.fromisoformat(sched["next_post_slot"]).astimezone(tz)
 
         job = ProductionJob(
+            project_id=project_id,
             title=title,
             category=category,
             source_asset_id=source_asset_id,
@@ -180,13 +192,223 @@ class MasterOrchestrator:
             "job_created",
             f"Created production job '{job.title}' ({category})",
             job_id=job.id,
-            payload={"video_provider": video_provider, "dry_run": dry_run, "source_asset_id": source_asset_id},
+            payload={"video_provider": video_provider, "dry_run": dry_run, "source_asset_id": source_asset_id,
+                     "project_id": project_id},
         )
         db.commit()
 
         if auto_advance:
             return self.advance_until_gate(db, job.id)
         return job
+
+    def create_project(
+        self,
+        db: Session,
+        title: str,
+        category: str,
+        source_asset_id: str | None = None,
+        video_provider: str = "google_flow",
+        target_duration_sec: float = 12.0,
+        dry_run: bool = False,
+        auto_advance: bool = True,
+    ) -> tuple[ProductionProject, ProductionJob]:
+        """Create a project waiting for photo choice, or attach an explicitly supplied source."""
+        if not self.studio_cfg.get_category(category):
+            raise ValueError(f"Unknown category '{category}'")
+
+        slot = (
+            db.query(ProjectSlot)
+            .filter(ProjectSlot.project_id.is_(None))
+            .order_by(ProjectSlot.slot_number.asc())
+            .with_for_update(skip_locked=True)
+            .first()
+        )
+        if slot is None:
+            raise ValueError("All three active project slots are in use. Complete or archive a project first.")
+
+        project = ProductionProject(title=title, category=category, status="active")
+        db.add(project)
+        db.flush()
+        slot.project_id = project.id
+        asset = db.get(SourceAsset, source_asset_id) if source_asset_id else None
+        if source_asset_id and (not asset or not asset.usage_permitted or asset.is_ai_generated or asset.is_synthetic_test_fixture):
+            raise ValueError("The selected source photo is missing or is not permitted for production.")
+        sched = compute_schedule_status()
+        tz = ZoneInfo(sched["timezone"])
+        scheduled_post = datetime.fromisoformat(sched["next_post_slot"]).astimezone(tz)
+        job = ProductionJob(
+            project_id=project.id,
+            title=title,
+            category=category,
+            source_asset_id=asset.id if asset else None,
+            current_stage=WorkflowStage.MOTION_PLANNING.value if asset else WorkflowStage.PHOTO_SELECTION.value,
+            status=JobStatus.READY_FOR_PRODUCTION.value if asset else JobStatus.AWAITING_SELECTION.value,
+            video_provider=video_provider,
+            target_duration_sec=max(10.0, min(15.0, target_duration_sec)),
+            dry_run=dry_run,
+            scheduled_post_for=scheduled_post,
+            max_retries=self.studio_cfg.orchestrator.max_retries_per_stage,
+            attempt_counts={},
+        )
+        db.add(job)
+        db.flush()
+        if asset:
+            db.add(ProjectPhotoSelection(project_id=project.id, source_asset_id=asset.id))
+        self._audit(
+            db,
+            "project_created",
+            f"Created project '{project.title}' ({category}).",
+            job_id=job.id,
+            payload={"project_id": project.id, "selected_asset_id": asset.id if asset else None},
+        )
+        db.commit()
+        db.refresh(project)
+        db.refresh(job)
+        # A selected source starts at Agent 2's existing motion-planning handoff.
+        return project, job
+
+    def select_project_photos(
+        self,
+        db: Session,
+        project_id: str,
+        *,
+        recommendation_ids: list[str] | None = None,
+        source_asset_ids: list[str] | None = None,
+    ) -> tuple[str, list[str]]:
+        """Attach chosen photos and give every project photo its own production job."""
+        project = db.get(ProductionProject, project_id)
+        if not project or project.status != "active":
+            raise ValueError("The selected project is missing or is no longer active.")
+        template_job = (
+            db.query(ProductionJob)
+            .filter_by(project_id=project_id)
+            .order_by(ProductionJob.created_at.desc(), ProductionJob.id.desc())
+            .first()
+        )
+        if not template_job:
+            raise ValueError("The project has no production job.")
+
+        assets: list[SourceAsset] = []
+        seen: set[str] = set()
+        recommendation_by_asset: dict[str, str] = {}
+        for asset_id in source_asset_ids or []:
+            asset = db.get(SourceAsset, asset_id)
+            if not asset:
+                raise ValueError(f"Selected photo was not found: {asset_id}")
+            if asset.id not in seen:
+                assets.append(asset)
+                seen.add(asset.id)
+        for recommendation_id in recommendation_ids or []:
+            recommendation = db.get(PhotoRecommendation, recommendation_id)
+            if not recommendation:
+                raise ValueError("A selected photo recommendation expired. Run discovery again.")
+            asset = self.research_agent.materialize_recommendation(db, recommendation.id)
+            recommendation_by_asset[asset.id] = recommendation.id
+            if asset.id not in seen:
+                assets.append(asset)
+                seen.add(asset.id)
+        if not assets:
+            raise ValueError("Select at least one photo for this project.")
+        if any(not asset.usage_permitted or asset.is_ai_generated or asset.is_synthetic_test_fixture for asset in assets):
+            raise ValueError("Only permitted, non-synthetic photographs can be selected for production.")
+
+        photo_jobs: list[ProductionJob] = []
+        for asset in assets:
+            already = db.query(ProjectPhotoSelection).filter_by(
+                project_id=project.id, source_asset_id=asset.id
+            ).first()
+            if not already:
+                db.add(ProjectPhotoSelection(
+                    project_id=project.id,
+                    source_asset_id=asset.id,
+                    recommendation_id=recommendation_by_asset.get(asset.id),
+                ))
+
+            job = db.query(ProductionJob).filter_by(
+                project_id=project.id, source_asset_id=asset.id
+            ).first()
+            if not job:
+                unassigned = db.query(ProductionJob).filter_by(
+                    project_id=project.id, source_asset_id=None,
+                    status=JobStatus.AWAITING_SELECTION.value,
+                ).order_by(ProductionJob.created_at.asc(), ProductionJob.id.asc()).first()
+                if unassigned:
+                    job = unassigned
+                    job.source_asset_id = asset.id
+                    job.title = f"{project.title} — {asset.title}"[:256]
+                    job.category = asset.category
+                    job.current_stage = WorkflowStage.MOTION_PLANNING.value
+                    job.status = JobStatus.READY_FOR_PRODUCTION.value
+                else:
+                    job = ProductionJob(
+                        project_id=project.id,
+                        title=f"{project.title} — {asset.title}"[:256],
+                        category=asset.category,
+                        source_asset_id=asset.id,
+                        current_stage=WorkflowStage.MOTION_PLANNING.value,
+                        status=JobStatus.READY_FOR_PRODUCTION.value,
+                        video_provider=template_job.video_provider,
+                        target_duration_sec=template_job.target_duration_sec,
+                        dry_run=template_job.dry_run,
+                        scheduled_post_for=template_job.scheduled_post_for,
+                        max_retries=template_job.max_retries,
+                        attempt_counts={},
+                    )
+                    db.add(job)
+                    db.flush()
+            photo_jobs.append(job)
+            # Flush the assigned photo before looking for another unassigned project job.
+            db.flush()
+
+        db.flush()
+        if not photo_jobs:
+            raise ValueError("Select at least one photo for this project.")
+        first_job = photo_jobs[0]
+        self._audit(
+            db,
+            "project_photos_selected",
+            f"Prepared {len(assets)} independent photo production record(s) for project '{project.title}'.",
+            job_id=first_job.id,
+            payload={"project_id": project.id, "source_asset_ids": [asset.id for asset in assets],
+                     "job_ids": [item.id for item in photo_jobs]},
+        )
+        db.commit()
+        return first_job.id, [asset.id for asset in assets]
+
+    def prepare_photo_flow_handoff(self, db: Session, job_id: str) -> ProductionJob:
+        """Run motion planning for one selected photo and persist its manual Flow package."""
+        job = db.get(ProductionJob, job_id, populate_existing=True)
+        if not job or not job.project_id or not job.source_asset_id:
+            raise ValueError("Select a project photo before preparing a Google Flow prompt.")
+        if job.video_provider != "google_flow":
+            raise ValueError("This project photo is not configured for Google Flow.")
+        if job.status == JobStatus.AWAITING_DROPIN.value:
+            return job
+        if job.status != JobStatus.READY_FOR_PRODUCTION.value or job.current_stage != WorkflowStage.MOTION_PLANNING.value:
+            raise ValueError("This photo is not waiting for its first motion prompt.")
+        result = self.advance_until_gate(db, job.id)
+        if result.status != JobStatus.AWAITING_DROPIN.value:
+            raise ValueError(result.last_error or "Could not prepare the Google Flow handoff.")
+        return result
+
+    @staticmethod
+    def _finish_project(db: Session, job: ProductionJob, status: str) -> None:
+        if not job.project_id:
+            return
+        project = db.get(ProductionProject, job.project_id)
+        jobs = db.query(ProductionJob).filter_by(project_id=job.project_id).all()
+        if not jobs or any(item.status not in (JobStatus.COMPLETED.value, JobStatus.CANCELLED.value)
+                           for item in jobs):
+            return
+        if project:
+            project.status = (
+                "completed" if all(item.status == JobStatus.COMPLETED.value for item in jobs)
+                else "cancelled" if all(item.status == JobStatus.CANCELLED.value for item in jobs)
+                else status
+            )
+        slot = db.query(ProjectSlot).filter_by(project_id=job.project_id).first()
+        if slot:
+            slot.project_id = None
 
     def recover_interrupted_jobs(self, db: Session) -> list[str]:
         """Recover jobs left in 'running' status after a crash, forced shutdown, or Windows restart."""
@@ -347,6 +569,7 @@ class MasterOrchestrator:
             if job.status in (
                 JobStatus.AWAITING_APPROVAL.value,
                 JobStatus.AWAITING_DROPIN.value,
+                JobStatus.AWAITING_SOUND.value,
                 JobStatus.PAUSED.value,
                 JobStatus.STOPPED.value,
                 JobStatus.COMPLETED.value,
@@ -384,7 +607,7 @@ class MasterOrchestrator:
 
     def _run_research_stage(self, db: Session, job: ProductionJob) -> None:
         run, t0 = self._start_stage_run(
-            db, job, WorkflowStage.RESEARCH.value, self.research_agent.name,
+            db, job, WorkflowStage.RESEARCH.value, "photography_researcher",
             {"category": job.category, "preset_source_asset_id": job.source_asset_id},
         )
         try:
@@ -408,8 +631,19 @@ class MasterOrchestrator:
                 asset = db.get(SourceAsset, res.selected_asset_id)
                 self._finish_stage_run(db, run, t0, "succeeded", res.model_dump())
 
-            # Hard human gate: Source Approval (skip wait ONLY if source asset was already explicitly approved)
-            if asset and asset.approval_status == "approved":
+            # Project jobs use their own exact-photo decision; legacy jobs retain library-level behavior.
+            project_decision = None
+            if asset and job.project_id:
+                project_decision = db.query(ApprovalDecision).filter_by(
+                    job_id=job.id, gate=WorkflowStage.SOURCE_APPROVAL.value
+                ).order_by(ApprovalDecision.decided_at.desc(), ApprovalDecision.id.desc()).first()
+            already_approved = (
+                bool(project_decision and project_decision.source_asset_id == asset.id
+                     and project_decision.decision == ApprovalDecisionType.APPROVED.value)
+                if job.project_id else bool(asset and asset.approval_status == "approved")
+            )
+            # Hard human gate: Source Approval.
+            if asset and already_approved:
                 self._audit(
                     db, "source_gate_preapproved",
                     f"Source asset '{asset.title}' was already approved; advancing to motion_planning.",
@@ -470,6 +704,7 @@ class MasterOrchestrator:
 
         db.add(ApprovalDecision(
             job_id=job.id,
+            source_asset_id=asset.id,
             gate=WorkflowStage.SOURCE_APPROVAL.value,
             decision=decision.value,
             reviewer=reviewer,
@@ -482,31 +717,45 @@ class MasterOrchestrator:
         )
 
         if decision == ApprovalDecisionType.APPROVED:
-            asset.approval_status = "approved"
-            asset.approval_notes = notes
-            asset.approved_at = utcnow()
+            if not job.project_id:
+                asset.approval_status = "approved"
+                asset.approval_notes = notes
+                asset.approved_at = utcnow()
             job.current_stage = WorkflowStage.MOTION_PLANNING.value
             job.status = JobStatus.PENDING.value
             db.commit()
             return self.advance_until_gate(db, job.id) if auto_advance else job
 
-        asset.approval_status = "rejected"
-        asset.approval_notes = notes
+        if not job.project_id:
+            asset.approval_status = "rejected"
+            asset.approval_notes = notes
         job.status = JobStatus.CANCELLED.value
         job.last_error = f"Source rejected: {notes}" if notes else "Source rejected by human."
+        self._finish_project(db, job, "cancelled")
         db.commit()
         return job
 
     def _run_motion_planning_stage(self, db: Session, job: ProductionJob) -> None:
         asset = db.get(SourceAsset, job.source_asset_id) if job.source_asset_id else None
-        if not asset or asset.approval_status != "approved":
+        selected_for_project = bool(
+            job.project_id and asset and db.query(ProjectPhotoSelection).filter_by(
+                project_id=job.project_id, source_asset_id=asset.id
+            ).first()
+        )
+        permitted_project_photo = bool(
+            selected_for_project and asset and asset.usage_permitted
+            and not asset.is_ai_generated and not asset.is_synthetic_test_fixture
+        )
+        if not asset or (job.project_id and not permitted_project_photo) or (
+            not job.project_id and asset.approval_status != "approved"
+        ):
             job.current_stage = WorkflowStage.SOURCE_APPROVAL.value
             job.status = JobStatus.AWAITING_APPROVAL.value
             db.commit()
             return
 
         run, t0 = self._start_stage_run(
-            db, job, WorkflowStage.MOTION_PLANNING.value, self.motion_director.name,
+            db, job, WorkflowStage.MOTION_PLANNING.value, "video_production_specialist",
             {"source_asset_id": asset.id, "duration_sec": job.target_duration_sec},
         )
         try:
@@ -569,7 +818,7 @@ class MasterOrchestrator:
 
         plan = MotionPlan.model_validate(plan_rec.plan_json)
         run, t0 = self._start_stage_run(
-            db, job, WorkflowStage.VIDEO_GENERATION.value, self.video_production.name,
+            db, job, WorkflowStage.VIDEO_GENERATION.value, "video_production_specialist",
             {"provider": job.video_provider, "dry_run": job.dry_run, "motion_plan_id": plan_rec.id},
         )
         try:
@@ -634,7 +883,7 @@ class MasterOrchestrator:
             return
 
         run, t0 = self._start_stage_run(
-            db, job, WorkflowStage.QUALITY_INSPECTION.value, self.quality_inspector.name,
+            db, job, WorkflowStage.QUALITY_INSPECTION.value, "quality_inspection_service",
             {"video_generation_id": vg.id},
         )
         try:
@@ -664,6 +913,31 @@ class MasterOrchestrator:
             db.add(qi)
             db.flush()
             self._finish_stage_run(db, run, t0, "succeeded", report.model_dump(), commit=False)
+
+            # Project Flow videos hand off to sound work; the final approval gate belongs after that stage.
+            if job.project_id:
+                if report.passed:
+                    job.current_stage = WorkflowStage.SOUND_RESEARCH.value
+                    job.status = JobStatus.AWAITING_SOUND.value
+                    job.last_error = None
+                    self._audit(
+                        db, "video_ready_for_sound",
+                        "Video passed motion and integrity inspection; waiting for sound work.",
+                        job_id=job.id,
+                        payload={"video_generation_id": vg.id, "quality_score": report.overall_score},
+                    )
+                else:
+                    job.status = JobStatus.FAILED.value
+                    job.last_error = report.summary
+                    self._audit(
+                        db, "project_video_rejected_by_quality",
+                        "Video failed motion or visual integrity inspection.",
+                        job_id=job.id,
+                        payload={"video_generation_id": vg.id, "quality_score": report.overall_score,
+                                 "report": report.model_dump()},
+                    )
+                db.commit()
+                return
 
             # Bounded automatic retry if QA recommends retry AND provider is automated (not manual / google_flow drop-in)
             gen_attempts = (job.attempt_counts or {}).get(WorkflowStage.VIDEO_GENERATION.value, 0)
@@ -816,6 +1090,7 @@ class MasterOrchestrator:
                 job.export_bundle_id = existing.id
                 job.status = JobStatus.COMPLETED.value
                 job.last_error = None
+                self._finish_project(db, job, "completed")
                 self._finish_stage_run(db, run, t0, "succeeded", {
                     "export_bundle_id": existing.id, "reused": True,
                 }, commit=False)
@@ -833,6 +1108,7 @@ class MasterOrchestrator:
                 job.export_bundle_id = bundle.id
                 job.status = JobStatus.COMPLETED.value
                 job.last_error = None
+                self._finish_project(db, job, "completed")
                 self._finish_stage_run(db, run, t0, "succeeded", {
                     "export_bundle_id": bundle.id, "version": bundle.version,
                     "zip_storage_key": bundle.zip_storage_key, "local_export_dir": bundle.local_export_dir,

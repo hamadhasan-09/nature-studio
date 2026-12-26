@@ -10,7 +10,7 @@ from typing import Any
 @dataclass
 class RawPhotoCandidate:
     origin: str
-    local_path: Path
+    local_path: Path | None
     category: str
     title: str
     external_id: str | None = None
@@ -27,6 +27,12 @@ class RawPhotoCandidate:
     authenticity_notes: str = ""
     description: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    preview_url: str | None = None
+    image_url: str | None = None
+    download_location: str | None = None
+    creator_url: str | None = None
+    width: int = 0
+    height: int = 0
 
 
 class StockPhotoProvider(ABC):

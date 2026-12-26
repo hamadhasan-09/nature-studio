@@ -13,7 +13,9 @@ from sqlalchemy.orm import Session
 from PIL import Image
 
 from app.config import Settings
-from app.db.models import AuditEvent, MotionPlanRecord, ProductionJob, SourceAsset, VideoGeneration
+from app.db.models import (
+    AuditEvent, MotionPlanRecord, ProductionJob, ProjectPhotoSelection, SourceAsset, VideoGeneration,
+)
 from app.media.atomic_files import atomic_output
 from app.media.ffmpeg_ops import probe_video
 from app.media.tools import find_media_tool
@@ -58,11 +60,23 @@ def verify_handoff(data: dict[str, Any], job_id: str) -> Path:
 
 
 def prepare_handoff(settings: Settings, storage: ObjectStorage, job: ProductionJob,
-                    asset: SourceAsset, plan_record: MotionPlanRecord, plan: MotionPlan) -> dict[str, Any]:
-    if asset.approval_status != 'approved' or not asset.usage_permitted:
-        raise ValueError('Google Flow requires an approved, permitted source photograph.')
-    if (asset.is_ai_generated or asset.is_synthetic_test_fixture or not asset.authenticity_verified) and not job.dry_run:
-        raise ValueError('Google Flow requires a verified real photograph.')
+                    asset: SourceAsset, plan_record: MotionPlanRecord, plan: MotionPlan,
+                    db: Session | None = None) -> dict[str, Any]:
+    selected_for_project = bool(
+        db and job.project_id and job.source_asset_id == asset.id and db.query(ProjectPhotoSelection.id).filter_by(
+            project_id=job.project_id, source_asset_id=asset.id
+        ).first()
+    )
+    if job.project_id:
+        if not selected_for_project or not asset.usage_permitted:
+            raise ValueError('Google Flow requires this permitted photograph to be selected in its project.')
+        if asset.is_ai_generated or asset.is_synthetic_test_fixture:
+            raise ValueError('Google Flow requires a real selected project photograph.')
+    else:
+        if asset.approval_status != 'approved' or not asset.usage_permitted:
+            raise ValueError('Google Flow requires an approved, permitted source photograph.')
+        if (asset.is_ai_generated or asset.is_synthetic_test_fixture or not asset.authenticity_verified) and not job.dry_run:
+            raise ValueError('Google Flow requires a verified real photograph.')
     directory = handoff_root(settings) / job.id
     directory.mkdir(parents=True, exist_ok=True)
     manifest = directory / 'handoff.json'
@@ -96,7 +110,8 @@ def prepare_handoff(settings: Settings, storage: ObjectStorage, job: ProductionJ
             temporary.write_bytes(encoded.getvalue())
         source_hash = file_sha256(temporary)
     data = {
-        'version': 1, 'job_id': job.id, 'source_asset_id': asset.id, 'motion_plan_id': plan_record.id,
+        'version': 2, 'job_id': job.id, 'project_id': job.project_id,
+        'source_asset_id': asset.id, 'motion_plan_id': plan_record.id,
         'created_ns': time.time_ns(), 'original_path': str(original), 'original_sha256': asset.sha256,
         'source_path': str(source), 'source_sha256': source_hash, 'flow_url': FLOW_URL,
         'expected_path': str(settings.resolve_path(settings.manual_clips_dir) / f'{job.id}.mp4'),
@@ -138,6 +153,8 @@ def queue_flow_clip(db: Session, settings: Settings, job_id: str, path: Path, *,
             job = db.get(ProductionJob, job_id, populate_existing=True)
             if not job or job.video_provider != 'google_flow':
                 raise ValueError('Google Flow job not found.')
+            if job.project_id and job.status != JobStatus.AWAITING_DROPIN.value:
+                raise ValueError('This project photo is not waiting for its first Flow download.')
             if job.status not in (JobStatus.AWAITING_DROPIN.value, JobStatus.FAILED.value,
                                   JobStatus.AWAITING_APPROVAL.value):
                 raise ValueError('Job is not ready for a Flow clip.')
@@ -155,7 +172,10 @@ def queue_flow_clip(db: Session, settings: Settings, job_id: str, path: Path, *,
                 plan = db.query(MotionPlanRecord).filter_by(job_id=job_id).order_by(MotionPlanRecord.version.desc()).first()
                 asset = db.get(SourceAsset, job.source_asset_id) if job.source_asset_id else None
                 if record and plan and asset:
-                    handoff = prepare_handoff(settings, get_storage(), job, asset, plan, MotionPlan.model_validate(plan.plan_json))
+                    handoff = prepare_handoff(
+                        settings, get_storage(), job, asset, plan,
+                        MotionPlan.model_validate(plan.plan_json), db=db,
+                    )
                     metadata = dict(record.provider_response_json or {}, handoff=handoff)
                     record.provider_response_json = metadata
             if not record or not metadata:
@@ -170,6 +190,7 @@ def queue_flow_clip(db: Session, settings: Settings, job_id: str, path: Path, *,
                 raise ValueError('Clip predates this handoff. Select the new download.')
             if not received_upload and time.time_ns() - before.st_mtime_ns < 3_000_000_000:
                 raise ValueError('Clip may still be downloading. Wait a few seconds and try again.')
+            video_info = validate_flow_video(path)
             digest = file_sha256(path)
             for event in db.query(AuditEvent).filter_by(event_type='flow_clip_queued').all():
                 if (event.payload_json or {}).get('sha256') == digest:
@@ -184,9 +205,11 @@ def queue_flow_clip(db: Session, settings: Settings, job_id: str, path: Path, *,
                     raise ValueError('Clip changed during import.')
             metadata = dict(metadata)
             metadata['flow_import'] = {'job_id': job_id, 'path': str(dest), 'sha256': digest,
-                                       'source_name': path.name, 'automatic': automatic}
+                                       'source_name': path.name, 'automatic': automatic,
+                                       'probe': video_info}
             db.add(VideoGeneration(job_id=job_id, motion_plan_id=plan.id, provider='google_flow',
-                                   status='awaiting_dropin', provider_response_json=metadata))
+                                   source_asset_id=job.source_asset_id, status='awaiting_dropin',
+                                   provider_response_json=metadata))
             job.current_stage = WorkflowStage.VIDEO_GENERATION.value
             job.status = JobStatus.PENDING.value
             job.last_error = None
@@ -229,7 +252,7 @@ class FlowDropInMonitor:
             if stat.st_size and now - old[2] >= self.stable_seconds:
                 try:
                     queue_flow_clip(db, self.settings, job.id, path, automatic=True)
-                except (ValueError, OSError) as exc:
+                except (ValueError, OSError, RuntimeError) as exc:
                     db.rollback()
                     db.add(AuditEvent(job_id=job.id, actor='flow_monitor', event_type='flow_clip_rejected',
                                       message=str(exc)))

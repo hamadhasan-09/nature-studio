@@ -31,6 +31,7 @@ class PexelsPhotoProvider(StockPhotoProvider):
             for item in photos[:limit]:
                 photo_id = str(item.get("id"))
                 src_url = (item.get("src") or {}).get("original") or (item.get("src") or {}).get("large2x")
+                src = item.get("src") or {}
                 if not src_url:
                     continue
                 img_path = target_dir / f"pexels_{photo_id}.jpg"
@@ -48,19 +49,22 @@ class PexelsPhotoProvider(StockPhotoProvider):
                         title=(item.get("alt") or f"Pexels Nature {photo_id}")[:240],
                         source_url=item.get("url"),
                         photographer=photographer,
-                        license_name="Pexels License (Free commercial use, no attribution required)",
+                        license_name="Pexels API photo license",
                         license_url="https://www.pexels.com/license/",
                         usage_permitted=True,
-                        attribution_required=False,
+                        attribution_required=True,
                         attribution_text=f"Photo by {photographer} on Pexels ({item.get('url')})",
                         is_ai_generated=False,
                         is_synthetic_test_fixture=False,
                         authenticity_verified=False,
-                        authenticity_notes=(
-                            "Fetched from Pexels API; inspect during Source Approval gate "
-                            "to confirm authentic photography (not AI art or composite)."
-                        ),
-                        metadata={"pexels_avg_color": item.get("avg_color")},
+                        authenticity_notes="Returned by Pexels' official photo API; API photo results are not forensic authenticity verification.",
+                        metadata={"pexels_avg_color": item.get("avg_color"),
+                                  "creator_url": item.get("photographer_url")},
+                        preview_url=src.get("medium") or src.get("small"),
+                        image_url=src_url,
+                        creator_url=item.get("photographer_url"),
+                        width=int(item.get("width") or 0),
+                        height=int(item.get("height") or 0),
                     )
                 )
         return candidates

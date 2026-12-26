@@ -72,3 +72,26 @@ def test_api_health_config_and_upload_flow(isolated_env: Path):
     assert r_ha.status_code == 200, r_ha.text
     assert r_ha.json()["status"] == "completed"
     assert r_ha.json()["export_bundle_id"] is not None
+
+    # New project workflow goes directly from photo selection to Agent 2's input stage.
+    r_project = client.post("/api/v1/projects", json={
+        "title": "Second Lake Project",
+        "category": "quiet_lakes_rivers",
+        "video_provider": "manual",
+        "dry_run": True,
+    })
+    assert r_project.status_code == 201, r_project.text
+    project_id = r_project.json()["project_id"]
+    assert r_project.json()["current_stage"] == "photo_selection"
+    r_select = client.post(f"/api/v1/projects/{project_id}/photos/select", json={
+        "source_asset_ids": [asset_id],
+    })
+    assert r_select.status_code == 200, r_select.text
+    assert r_select.json()["handoff_stage"] == "motion_planning"
+    assert r_select.json()["job_ids"] == [r_select.json()["job_id"]]
+    r_project_photos = client.get(f"/api/v1/projects/{project_id}/photos")
+    assert r_project_photos.status_code == 200, r_project_photos.text
+    assert len(r_project_photos.json()) == 1
+    assert r_project_photos.json()[0]["is_agent_2_input"] is True
+    assert r_project_photos.json()[0]["production_job_id"] == r_select.json()["job_id"]
+    assert r_project_photos.json()[0]["motion_plan_status"] == "Not prepared"

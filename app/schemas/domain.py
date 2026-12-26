@@ -6,10 +6,12 @@ from enum import StrEnum
 
 class WorkflowStage(StrEnum):
     RESEARCH = "research"
+    PHOTO_SELECTION = "photo_selection"
     SOURCE_APPROVAL = "source_approval"
     MOTION_PLANNING = "motion_planning"
     VIDEO_GENERATION = "video_generation"
     QUALITY_INSPECTION = "quality_inspection"
+    SOUND_RESEARCH = "sound_research"
     HUMAN_APPROVAL = "human_approval"
     EXPORT = "export"
 
@@ -20,6 +22,7 @@ WORKFLOW_ORDER: list[WorkflowStage] = [
     WorkflowStage.MOTION_PLANNING,
     WorkflowStage.VIDEO_GENERATION,
     WorkflowStage.QUALITY_INSPECTION,
+    WorkflowStage.SOUND_RESEARCH,
     WorkflowStage.HUMAN_APPROVAL,
     WorkflowStage.EXPORT,
 ]
@@ -31,6 +34,9 @@ class JobStatus(StrEnum):
     PAUSED = "paused"
     STOPPED = "stopped"
     AWAITING_APPROVAL = "awaiting_approval"
+    AWAITING_SELECTION = "awaiting_selection"
+    READY_FOR_PRODUCTION = "ready_for_production"
+    AWAITING_SOUND = "awaiting_sound"
     AWAITING_DROPIN = "awaiting_dropin"
     COMPLETED = "completed"
     FAILED = "failed"

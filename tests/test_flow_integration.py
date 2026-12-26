@@ -64,6 +64,15 @@ def download(path, content=b'clip bytes', age=5):
     return path
 
 
+@pytest.fixture
+def validated_queue_clip(monkeypatch):
+    """Keep import-state tests focused while other cases exercise FFprobe directly."""
+    monkeypatch.setattr(flow, 'validate_flow_video', lambda _path: {
+        'has_video': True, 'duration_sec': 12.0, 'video_duration_sec': 12.0,
+        'width': 1080, 'height': 1920, 'fps': 30.0,
+    })
+
+
 def test_source_persists_after_temporary_cleanup(handoff_job):
     job_id, handoff, _ = handoff_job
     with tempfile.TemporaryDirectory() as tmp:
@@ -93,7 +102,7 @@ def test_tampered_source_is_rejected(handoff_job):
         flow.verify_handoff(handoff, job_id)
 
 
-def test_monitor_waits_for_stable_new_clip(handoff_job):
+def test_monitor_waits_for_stable_new_clip(handoff_job, validated_queue_clip):
     job_id, _, _ = handoff_job
     settings = get_settings()
     with get_session_factory()() as db:
@@ -111,6 +120,22 @@ def test_monitor_waits_for_stable_new_clip(handoff_job):
         assert db.query(AuditEvent).filter_by(job_id=job_id, event_type='flow_clip_queued').count() == 1
 
 
+def test_monitor_recovers_after_restart_without_importing_a_partial_clip(handoff_job, validated_queue_clip):
+    job_id, _, _ = handoff_job
+    settings = get_settings()
+    with get_session_factory()() as db:
+        age_handoff(db, job_id)
+        path = download(settings.resolve_path(settings.manual_clips_dir) / f'{job_id}.mp4')
+        before_restart = flow.FlowDropInMonitor(settings, stable_seconds=3)
+        before_restart.scan(db, now=0)
+
+        after_restart = flow.FlowDropInMonitor(settings, stable_seconds=3)
+        after_restart.scan(db, now=2)
+        assert flow.latest_handoff(db, job_id)[1].get('flow_import') is None
+        after_restart.scan(db, now=6)
+        assert flow.latest_handoff(db, job_id)[1]['flow_import']['automatic'] is True
+
+
 def test_stale_clip_rejected(handoff_job, isolated_env):
     job_id, _, _ = handoff_job
     path = download(isolated_env / 'old.mp4', age=120)
@@ -118,7 +143,7 @@ def test_stale_clip_rejected(handoff_job, isolated_env):
         flow.queue_flow_clip(db, get_settings(), job_id, path)
 
 
-def test_ambiguous_downloads_require_manual_selection(handoff_job):
+def test_ambiguous_downloads_require_manual_selection(handoff_job, validated_queue_clip):
     job_id, _, _ = handoff_job
     settings = get_settings()
     folder = settings.resolve_path(settings.manual_clips_dir)
@@ -134,7 +159,7 @@ def test_ambiguous_downloads_require_manual_selection(handoff_job):
         assert flow.latest_handoff(db, job_id)[1]['flow_import']['automatic'] is False
 
 
-def test_duplicate_and_wrong_job_rejected(handoff_job, isolated_env):
+def test_duplicate_and_wrong_job_rejected(handoff_job, isolated_env, validated_queue_clip):
     job_id, _, orch = handoff_job
     with get_session_factory()() as db:
         first = db.get(SourceAsset, flow.latest_handoff(db, job_id)[1]['handoff']['source_asset_id'])
@@ -207,7 +232,7 @@ def test_flow_never_calls_paid_vision_or_video(handoff_job, monkeypatch):
         assert job.status == JobStatus.AWAITING_DROPIN.value, job.last_error
 
 
-def test_api_upload_keeps_flow_provider_and_advances(handoff_job, monkeypatch):
+def test_api_upload_keeps_flow_provider_and_advances(handoff_job, monkeypatch, validated_queue_clip):
     from types import SimpleNamespace
     from fastapi import UploadFile
     from app.api import routes

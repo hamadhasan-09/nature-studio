@@ -11,6 +11,7 @@ from app.config import get_settings
 from app.db.session import init_db
 from app.desktop.bridge import WorkerBridge
 from app.desktop.instance import DesktopInstance
+from app.desktop.callback_server import LocalCallbackServer
 from app.desktop.main_window import NatureStudioWindow
 from app.desktop.theme import DARK_QSS, create_studio_icon
 from app.desktop.tray import StudioTrayIcon
@@ -37,6 +38,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     worker = BackgroundWorkerService(poll_interval_sec=1.5)
+    callback_server = LocalCallbackServer(get_settings())
+    callback_ready = callback_server.start()
     bridge = WorkerBridge(worker)
     quitting = False
 
@@ -53,12 +56,15 @@ def main(argv: list[str] | None = None) -> int:
                 QTimer.singleShot(100, finish_shutdown)
                 return
             worker.stop(timeout_sec=0)
+            callback_server.stop()
             tray.hide()
             instance.close()
             app.quit()
         QTimer.singleShot(0, finish_shutdown)
 
-    window = NatureStudioWindow(worker, on_explicit_quit=explicit_quit, defer_refresh=True)
+    window = NatureStudioWindow(worker, on_explicit_quit=explicit_quit, defer_refresh=True,
+                                oauth_callback_ready=callback_ready,
+                                oauth_callback_error=callback_server.error)
     window.show_initializing()
 
     def show_window() -> None:

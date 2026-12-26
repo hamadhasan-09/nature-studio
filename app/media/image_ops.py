@@ -115,3 +115,13 @@ def prepare_vertical_source_image(
             cropped = cropped.resize((target_width, target_height), Image.Resampling.LANCZOS)
         cropped.save(dest_path, format="JPEG", quality=95, optimize=True)
     return dest_path
+
+
+def prepare_photo_thumbnail(src_path: Path, dest_path: Path, max_size: tuple[int, int] = (360, 640)) -> Path:
+    """Write a compact, EXIF-corrected thumbnail from the vertical source crop."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(src_path) as img:
+        thumb = ImageOps.exif_transpose(img).convert("RGB")
+        thumb.thumbnail(max_size, Image.Resampling.LANCZOS)
+        thumb.save(dest_path, format="JPEG", quality=86, optimize=True)
+    return dest_path

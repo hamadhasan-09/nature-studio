@@ -35,13 +35,13 @@ def test_empty_and_legacy_sqlite_migration_preserve_records(tmp_path):
     upgrade_database(engine)
     upgrade_database(engine)
     with engine.connect() as conn:
-        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "0002_integrity"
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "0008_publishing_performance"
         assert conn.exec_driver_sql("SELECT message FROM audit_events WHERE id='old'").scalar() == "keep"
         assert conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
     empty = create_engine(f"sqlite:///{(tmp_path / 'empty.db').as_posix()}")
     upgrade_database(empty)
     with empty.connect() as conn:
-        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "0002_integrity"
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "0008_publishing_performance"
         from alembic.autogenerate import compare_metadata
         from alembic.migration import MigrationContext
         from app.db.base import Base

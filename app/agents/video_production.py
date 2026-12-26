@@ -47,7 +47,9 @@ class VideoProductionAgent:
             if not asset:
                 raise ValueError('Google Flow source photograph is missing.')
             prior, metadata = latest_handoff(db, job.id)
-            handoff = prepare_handoff(self.settings, self.storage, job, asset, motion_plan_record, motion_plan)
+            handoff = prepare_handoff(
+                self.settings, self.storage, job, asset, motion_plan_record, motion_plan, db=db
+            )
             source_path = verify_handoff(handoff, job.id)
             if (prior and prior.status == 'awaiting_dropin' and metadata
                     and metadata['handoff'].get('motion_plan_id') == motion_plan_record.id):
@@ -59,6 +61,7 @@ class VideoProductionAgent:
                 validate_flow_video(clip_path)
         vg = VideoGeneration(
             job_id=job.id,
+            source_asset_id=job.source_asset_id,
             motion_plan_id=motion_plan_record.id,
             provider=provider.name,
             status="processing",

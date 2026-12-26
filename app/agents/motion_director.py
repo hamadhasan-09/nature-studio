@@ -13,7 +13,9 @@ GLOBAL_NEGATIVE_PROMPT = (
     "camera movement, panning, tilting, zooming, dolly, tracking shot, handheld shake, "
     "transitions, fades, cuts, text, subtitles, captions, watermark, logo, color grading, "
     "cinematic filter, lens flare, bokeh shift, dramatic lighting shift, fantasy elements, "
-    "exaggerated wind, morphing trees, melting rocks, warped horizon, plastic texture, "
+    "added objects, artificial cinematic effects, artificial camera movement, composition change, "
+    "lighting change, exposure shift, focus change, perspective change, exaggerated wind, "
+    "morphing trees, melting rocks, warped horizon, plastic texture, flicker, strobing, "
     "unnatural AI animation, hyperlapse, timelapse"
 )
 
@@ -27,11 +29,98 @@ class MotionDirectorAgent:
         self.settings = settings
         self.studio_cfg = studio_cfg
 
+    @staticmethod
+    def _scene_text(asset: SourceAsset, category_label: str | None) -> str:
+        metadata = asset.metadata_json or {}
+        photo_analysis = metadata.get("photo_analysis") or {}
+        signals = photo_analysis.get("signals") or {}
+        extra = metadata.get("alt_text") or metadata.get("tags") or metadata.get("scene") or ""
+        if isinstance(extra, list):
+            extra = " ".join(str(value) for value in extra)
+        return " ".join((asset.title, asset.description or "", category_label or "", str(extra),
+                         " ".join(signals.get("possible_movable_elements", [])))).lower()
+
+    def _photo_elements(self, asset: SourceAsset, configured_movable: list[str],
+                        configured_static: list[str], category_label: str | None) -> tuple[list[str], list[str]]:
+        """Use listing cues and category defaults to keep motion suggestions tied to the selected photo."""
+        text = self._scene_text(asset, category_label)
+        groups = {
+            "vegetation": ("forest", "woodland", "tree", "pine", "leaf", "leaves", "foliage", "branch"),
+            "water": ("water", "lake", "river", "stream", "ocean", "sea", "wave", "shore", "coast"),
+            "sky": ("cloud", "sky", "overcast"),
+            "mist": ("mist", "fog", "haze"),
+            "rain": ("rain", "drizzle", "raindrop", "wet"),
+            "grass": ("grass", "meadow", "field", "reed", "vegetation"),
+        }
+        elements = {
+            "vegetation": ["leaves", "pine_needles", "branches", "wet_leaves"],
+            "water": ["water_surface", "water_ripples", "ripples", "waves", "sea_foam"],
+            "sky": ["clouds"],
+            "mist": ["drifting_fog", "light_mist"],
+            "rain": ["rain", "wet_leaves"],
+            "grass": ["tall_grass", "grass", "reeds", "coastal_grass"],
+        }
+        detected_groups = [name for name, cues in groups.items() if any(cue in text for cue in cues)]
+        if detected_groups:
+            movable = []
+            for group in detected_groups:
+                preferred = [element for element in configured_movable if element in elements[group]]
+                for element in (preferred or elements[group])[:2]:
+                    if element not in movable:
+                        movable.append(element)
+            for element in configured_movable:
+                if len(movable) >= 4:
+                    break
+                if element not in movable:
+                    movable.append(element)
+        else:
+            movable = list(configured_movable[:4])
+        if not movable:
+            movable = ["leaves"]
+
+        static_by_group = {
+            "vegetation": ["tree_trunks", "forest_floor", "ground"],
+            "water": ["shoreline", "riverbank", "rocks"],
+            "sky": ["horizon", "mountain_peaks", "ridge_lines"],
+            "mist": ["trees", "terrain", "horizon"],
+            "rain": ["ground", "rocks", "tree_trunks"],
+            "grass": ["ground", "stones", "tree_trunks"],
+        }
+        static = list(dict.fromkeys([
+            *configured_static[:4],
+            *(item for group in detected_groups for item in static_by_group[group]),
+        ]))[:6]
+        return movable, static
+
+    @staticmethod
+    def _prompt_text(asset: SourceAsset, scene_summary: str, movable: list[MovableElementSpec],
+                     static_locked: list[str], lighting: str, duration_sec: float) -> str:
+        movable_phrase = "; ".join(
+            f"{item.element.replace('_', ' ')}: {item.motion_type}, {item.intensity.replace('_', ' ')}"
+            for item in movable
+        )
+        static_phrase = ", ".join(item.replace("_", " ") for item in static_locked) or "all other visible scene geometry"
+        return (
+            f"Create one continuous {duration_sec:.1f}-second photorealistic nature video from the supplied original photograph, "
+            f"'{asset.title}'. Visible scene: {scene_summary}. {lighting} Preserve the photograph's exact framing, "
+            "composition, perspective, color, exposure, focus, and lighting. Keep a stationary camera, with the camera "
+            "completely stationary on a locked tripod for the entire clip: no pan, tilt, zoom, shake, dolly, reframing, "
+            "or parallax. Animate only "
+            f"the naturally movable elements already visible in the photo: {movable_phrase}. Keep these visible structures "
+            f"rigid and unchanged: {static_phrase}. All remaining pixels and objects stay fixed. Use slow, subtle, "
+            "physically plausible environmental movement and realistic photorealistic texture. No transitions or cuts, "
+            "captions, subtitles, labels, or watermarks. "
+            "Do not add, remove, replace, or invent any object, subject, light source, text, or effect."
+        )
+
     def _deterministic_plan(self, asset: SourceAsset, duration_sec: float) -> MotionPlan:
         cat = self.studio_cfg.get_category(asset.category)
-        movable_names = cat.movable_elements if cat else ["leaves", "clouds", "water_surface"]
-        static_names = cat.static_elements if cat else ["rocks", "tree_trunks", "horizon", "ground"]
+        configured_movable = cat.movable_elements if cat else ["leaves", "clouds", "water_surface"]
+        configured_static = cat.static_elements if cat else ["rocks", "tree_trunks", "horizon", "ground"]
         ambient_tags = cat.ambient_tags if cat else ["nature", "ambient"]
+        movable_names, static_names = self._photo_elements(
+            asset, list(configured_movable), list(configured_static), cat.label if cat else None
+        )
 
         motion_verb_map = {
             "leaves": ("very gentle wind sway", "very_subtle"),
@@ -63,24 +152,18 @@ class MotionDirectorAgent:
             )
             for el in movable_names[:4]
         ]
-        movable_phrase = ", ".join(f"{m.element.replace('_', ' ')} ({m.motion_type})" for m in movable_specs)
-        static_phrase = ", ".join(s.replace("_", " ") for s in static_names)
-
-        prompt = (
-            f"Locked-off tripod footage of this exact photograph: {asset.title}. "
-            f"Scene: {asset.description or (cat.label if cat else asset.category)}. "
-            f"Preserve the photograph's original composition, lighting, colors, and exposure. "
-            f"Only where already visible, animate subtle natural movement in: {movable_phrase}. "
-            f"Keep completely stationary and unaltered: {static_phrase}. "
-            f"Stationary camera, zero zoom, pan, tilt or shake. No transitions, artificial effects, "
-            f"filters, text, captions or added objects."
+        scene_summary = asset.description or (cat.label if cat else asset.category.replace("_", " "))
+        lighting = "Preserve the exact original natural lighting, shadows, colors, and exposure."
+        prompt = self._prompt_text(
+            asset, scene_summary, movable_specs, static_names, lighting,
+            max(10.0, min(15.0, duration_sec)),
         )
         return MotionPlan(
             planner_backend="deterministic_rules",
             category=asset.category,
             source_asset_id=asset.id,
-            scene_summary=f"{cat.label if cat else asset.category}: {asset.title}",
-            lighting_and_atmosphere="Preserve exact original natural lighting, shadows, and muted tones.",
+            scene_summary=f"{asset.title}: {scene_summary}",
+            lighting_and_atmosphere=lighting,
             movable_elements=movable_specs,
             static_locked_elements=static_names,
             camera_lock=CameraLockSpec(),
@@ -134,7 +217,14 @@ STRICT RULES:
             duration_sec=max(10.0, min(15.0, duration_sec)),
             aspect_ratio="9:16",
             ambient_audio_tags=[str(x).lower() for x in raw.get("ambient_audio_tags", [])][:5],
-            prompt_text=str(raw.get("prompt_text") or ""),
+            prompt_text=self._prompt_text(
+                asset,
+                str(raw.get("scene_summary") or asset.description or asset.title),
+                movable,
+                [str(x) for x in raw.get("static_locked_elements", ["horizon", "terrain"])],
+                str(raw.get("lighting_and_atmosphere") or "Preserve original natural lighting."),
+                max(10.0, min(15.0, duration_sec)),
+            ),
             negative_prompt_text=GLOBAL_NEGATIVE_PROMPT,
             authenticity_preservation_notes=str(raw.get("authenticity_preservation_notes") or "Keep static geometry locked."),
         )

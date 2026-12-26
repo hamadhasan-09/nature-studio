@@ -147,7 +147,8 @@ def test_snapshot_reads_off_gui_thread(qt_app, isolated_env, monkeypatch):
     try:
         wait_for(qt_app, lambda: bool(window._snapshot.schedule))
         assert threads and all(t != threading.get_ident() for t in threads)
-        assert window.tabs.count() == 6
+        assert window.tabs.count() == 7
+        assert "PERFORMANCE" in [window.tabs.tabText(index) for index in range(window.tabs.count())]
     finally:
         window.prepare_for_quit()
         wait_for(qt_app, window.tasks.is_idle)

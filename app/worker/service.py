@@ -22,6 +22,7 @@ from app.db.session import get_session_factory, init_db
 from app.orchestrator.engine import MasterOrchestrator
 from app.schemas.domain import JobStatus, WorkflowStage
 from app.services.flow_handoff import FlowDropInMonitor
+from app.services.publishing import PublishingPerformanceAgent
 from app.services.schedule_service import compute_schedule_status
 from app.storage import get_storage
 from app.worker.ownership import FileLease, lock_directory
@@ -200,6 +201,7 @@ class BackgroundWorkerService:
         orch = MasterOrchestrator(settings, studio_cfg, storage)
         session_factory = get_session_factory()
         flow_monitor = FlowDropInMonitor(settings)
+        publishing = PublishingPerformanceAgent(settings, storage)
 
         # Startup restart recovery: any job left in 'running' after crash/reboot returns to 'pending'
         try:
@@ -209,11 +211,18 @@ class BackgroundWorkerService:
                 if problems:
                     self._emit_snapshot(last_error="Export recovery: " + "; ".join(problems))
                 recovered = orch.recover_interrupted_jobs(db)
+                publish_recovery = publishing.recover_after_restart(db)
                 if recovered:
                     self._emit_snapshot(recovered_on_start=len(recovered))
                     self._notify(
                         "Nature Studio — Recovered Jobs",
                         f"Recovered {len(recovered)} unfinished job(s) after restart.",
+                    )
+                if publish_recovery["ambiguous"] or publish_recovery["overdue"]:
+                    self._notify(
+                        "Nature Studio — Publishing Needs Review",
+                        f"{publish_recovery['ambiguous']} uncertain upload(s) need platform verification; "
+                        f"{publish_recovery['overdue']} overdue schedule(s) need reconfirmation.",
                     )
         except Exception as exc:
             self._emit_snapshot(last_error=f"Recovery error: {exc}")
@@ -234,6 +243,7 @@ class BackgroundWorkerService:
                     with cancellation_scope(lambda: 'worker_stop' if self._stop_event.is_set() else
                                             ('worker_pause' if not self._run_event.is_set() else None)):
                         flow_monitor.scan(db)
+                        publishing.tick(db)
                     pending_count = db.query(ProductionJob).filter_by(status=JobStatus.PENDING.value).count()
                     awaiting_approval = db.query(ProductionJob).filter_by(status=JobStatus.AWAITING_APPROVAL.value).count()
                     awaiting_dropin = db.query(ProductionJob).filter_by(status=JobStatus.AWAITING_DROPIN.value).count()

@@ -136,6 +136,23 @@ class Settings(BaseSettings):
     # External APIs (all optional for local MVP)
     pexels_api_key: str = ""
     unsplash_access_key: str = ""
+    tiktok_client_key: str = ""
+    tiktok_client_secret: str = ""
+    # Must be set only after TikTok approves discovery.cml.read for this application.
+    tiktok_cml_approved: bool = False
+    tiktok_oauth_redirect_uri: str = "http://127.0.0.1:8000/api/v1/publishing/oauth/tiktok/callback"
+    tiktok_content_posting_enabled: bool = False
+    tiktok_direct_post_audited: bool = False
+    instagram_app_id: str = ""
+    instagram_app_secret: str = ""
+    instagram_oauth_redirect_uri: str = "http://127.0.0.1:8000/api/v1/publishing/oauth/instagram/callback"
+    instagram_api_version: str = "v24.0"
+    instagram_content_publishing_enabled: bool = False
+    instagram_insights_enabled: bool = False
+    youtube_client_id: str = ""
+    youtube_client_secret: str = ""
+    youtube_oauth_redirect_uri: str = "http://127.0.0.1:8000/api/v1/publishing/oauth/youtube/callback"
+    youtube_analytics_enabled: bool = False
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
 
@@ -212,9 +229,27 @@ class Settings(BaseSettings):
                 "kling": False,
                 "veo": False,
             },
+            "sound_discovery": {
+                "tiktok_cml_credentials_configured": bool(
+                    self.tiktok_client_key and self.tiktok_client_secret
+                ),
+                "tiktok_cml_approved": self.tiktok_cml_approved,
+                "instagram_audio_discovery": "manual_official_fallback",
+                "youtube_sound_stats": "not_available_from_official_public_discovery",
+            },
             "publishing": {
                 "auto_publish_enabled": False,
-                "note": "Export-only in MVP; human approval required before any publishing.",
+                "oauth": {
+                    "tiktok_configured": bool(self.tiktok_client_key and self.tiktok_client_secret),
+                    "tiktok_content_posting_enabled": self.tiktok_content_posting_enabled,
+                    "tiktok_direct_post_audited": self.tiktok_direct_post_audited,
+                    "instagram_configured": bool(self.instagram_app_id and self.instagram_app_secret),
+                    "instagram_content_publishing_enabled": self.instagram_content_publishing_enabled,
+                    "instagram_insights_enabled": self.instagram_insights_enabled,
+                    "youtube_configured": bool(self.youtube_client_id and self.youtube_client_secret),
+                    "youtube_analytics_enabled": self.youtube_analytics_enabled,
+                },
+                "note": "Only a checksum-approved Agent 4 final video can be published, after explicit user confirmation.",
             },
         }
 

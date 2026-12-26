@@ -16,42 +16,38 @@ class LocalFolderPhotoProvider(StockPhotoProvider):
 
     def discover(self, category: str, query: str, limit: int = 5, download_dir: Path | None = None) -> list[RawPhotoCandidate]:
         self.root_dir.mkdir(parents=True, exist_ok=True)
-        # Prefer category subfolder if it exists; otherwise check root files directly
         cat_dir = self.root_dir / category
-        search_dirs = [cat_dir] if cat_dir.exists() else [self.root_dir]
-        # Also allow root files if category subfolder exists and has fewer than limit
-        if cat_dir.exists() and self.root_dir not in search_dirs:
-            search_dirs.append(self.root_dir)
+        if cat_dir.exists():
+            search_files = list(cat_dir.rglob("*")) + [p for p in self.root_dir.iterdir() if p.is_file()]
+        else:
+            search_files = list(self.root_dir.rglob("*"))
 
         results: list[RawPhotoCandidate] = []
         seen: set[Path] = set()
-        for folder in search_dirs:
-            for path in sorted(folder.iterdir()):
-                if not path.is_file() or path in seen:
-                    continue
-                if path.suffix.lower() not in self.allowed_extensions:
-                    continue
-                seen.add(path)
-                results.append(
-                    RawPhotoCandidate(
-                        origin="local_folder",
-                        local_path=path,
-                        category=category,
-                        title=path.stem.replace("_", " ").replace("-", " ").strip().title() or path.name,
-                        source_url=f"local://{path.name}",
-                        photographer="User Library",
-                        license_name="user_owned_or_licensed",
-                        usage_permitted=self.user_attested_real,
-                        attribution_required=False,
-                        is_ai_generated=False,
-                        is_synthetic_test_fixture=False,
-                        authenticity_verified=self.user_attested_real,
-                        authenticity_notes=(
-                            "Supplied via user local photos inbox; user attestation enabled. "
-                            "Verify EXIF/source manually at Source Approval gate."
-                        ),
-                    )
+        for path in sorted(search_files):
+            if not path.is_file() or path in seen:
+                continue
+            if path.suffix.lower() not in self.allowed_extensions:
+                continue
+            seen.add(path)
+            results.append(
+                RawPhotoCandidate(
+                    origin="local_folder",
+                    local_path=path,
+                    category=category,
+                    title=path.stem.replace("_", " ").replace("-", " ").strip().title() or path.name,
+                    source_url=f"local://{path.relative_to(self.root_dir).as_posix()}",
+                    photographer="User Library",
+                    license_name="user_owned_or_licensed",
+                    usage_permitted=self.user_attested_real,
+                    attribution_required=False,
+                    is_ai_generated=False,
+                    is_synthetic_test_fixture=False,
+                    authenticity_verified=self.user_attested_real,
+                    authenticity_notes="Supplied via the configurable local photo folder; user attestation is not forensic verification.",
+                    metadata={"local_relative_path": path.relative_to(self.root_dir).as_posix()},
                 )
-                if len(results) >= limit:
-                    return results
+            )
+            if len(results) >= limit:
+                return results
         return results
