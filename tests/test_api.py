@@ -95,3 +95,15 @@ def test_api_health_config_and_upload_flow(isolated_env: Path):
     assert r_project_photos.json()[0]["is_agent_2_input"] is True
     assert r_project_photos.json()[0]["production_job_id"] == r_select.json()["job_id"]
     assert r_project_photos.json()[0]["motion_plan_status"] == "Not prepared"
+\n\ndef test_storage_diagnostics_reports_directory_state(isolated_env: Path):
+    client = TestClient(app)
+    response = client.get("/api/v1/diagnostics/storage")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["storage_backend"]
+    assert set(data["directories"]) == {"photos_inbox", "ambient_audio", "manual_clips", "exports"}
+    assert isinstance(data["all_directories_available"], bool)
+    assert all(set(item) == {"exists", "is_directory"} for item in data["directories"].values())
+
+
