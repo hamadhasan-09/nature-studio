@@ -339,6 +339,30 @@ def health() -> dict[str, Any]:
     }
 
 
+@router.get("/diagnostics/storage")
+def storage_diagnostics() -> dict[str, Any]:
+    """Report local storage directory availability without exposing paths."""
+    settings = get_settings()
+    folders = {
+        "photos_inbox": settings.photos_inbox_dir,
+        "ambient_audio": settings.ambient_audio_dir,
+        "manual_clips": settings.manual_clips_dir,
+        "exports": settings.exports_dir,
+    }
+    checks = {}
+    for name, configured_path in folders.items():
+        path = settings.resolve_path(configured_path)
+        checks[name] = {
+            "exists": path.exists(),
+            "is_directory": path.is_dir(),
+        }
+    return {
+        "storage_backend": settings.storage_backend,
+        "directories": checks,
+        "all_directories_available": all(item["exists"] and item["is_directory"] for item in checks.values()),
+    }
+
+
 @router.get("/config")
 def studio_config() -> dict[str, Any]:
     cfg = get_studio_config()
